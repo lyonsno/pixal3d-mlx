@@ -30,7 +30,13 @@ def uv_unwrap(vertices, faces):
     import xatlas
 
     atlas = xatlas.Atlas()
-    atlas.add_mesh(vertices.astype(np.float32), faces.astype(np.uint32))
+    # xatlas 0.0.11 ignores triangles with area <= FLT_EPSILON. In the
+    # decoder's unit cube this can map real surface detail to UV (0, 0).
+    # Scale only its working copy by a power of two. This lowers the area
+    # cutoff to ~7.3e-12 in model units without moving exported vertices.
+    atlas_vertices = vertices.astype(np.float32)
+    atlas_vertices *= 128.0
+    atlas.add_mesh(atlas_vertices, faces.astype(np.uint32))
     chart_options = xatlas.ChartOptions()
     chart_options.max_iterations = 0  # skip slow chart optimization (1/56th time, ~same quality)
     atlas.generate(chart_options=chart_options)
