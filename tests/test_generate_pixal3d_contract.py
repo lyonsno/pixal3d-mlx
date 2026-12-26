@@ -165,6 +165,7 @@ def test_hr_and_texture_projection_follow_actual_latent_grid(monkeypatch, resolu
         def __call__(self, *args, **kwargs):
             return mx.zeros((2, 7)), mx.zeros((2, 4), dtype=mx.int32), []
 
+    stage_settings = []
     extracted_grids = []
     weights = []
     bundle = generate_pixal3d.ViewSet([object(), object()], 1.0)
@@ -174,6 +175,8 @@ def test_hr_and_texture_projection_follow_actual_latent_grid(monkeypatch, resolu
         if multi:
             assert args[0] is bundle
             assert kwargs["camera_params"] is None
+        stage_settings.append((kwargs["image_size"], kwargs.get("use_naf_upsample", False),
+                               kwargs.get("upsample_target_size")))
         extracted_grids.append(grid_resolution)
         return {}, {}
 
@@ -186,9 +189,14 @@ def test_hr_and_texture_projection_follow_actual_latent_grid(monkeypatch, resolu
         if "concat_cond" in kwargs:
             # Both extraction and sparse indexing must use the matching grid.
             assert extracted_grids == [16, 32, resolution // 16, resolution // 16]
+            assert stage_settings == [(512, False, None), (512, True, 512),
+                                      (1024, True, 512), (1024, True, 512)]
             assert indexed_grids == [32, resolution // 16, resolution // 16]
             flows = [name for name in weights if "_flow_" in name]
             assert len(flows) == 4
+            if multi:
+                revision = "b0cb2e1b794cab9aa0ac38a95d794a4d9337437f"
+                assert all(f"/snapshots/{revision}/ckpts/" in path for path in flows)
             for name in weights:
                 assert name.endswith("_mv.safetensors") == (multi and name in flows)
             raise ReachedSampler
