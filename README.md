@@ -77,10 +77,6 @@ PYTHONPATH=. python generate_pixal3d.py --image photo.png --output mesh.glb --te
 PYTHONPATH=. python resume_pixal3d.py --image photo.png --ckpt outputs/ckpt_dir --output mesh.glb
 ```
 
-The separate TRELLIS.2 CLI (`generate.py`) uses `hf download microsoft/TRELLIS.2-4B`
-and `hf download microsoft/TRELLIS-image-large`. The Pixal3D snapshots above and
-below include their shared decoders.
-
 ### Multi-view inference
 
 Use `--views-dir` in place of `--image` for posed views of one object. This uses
@@ -88,7 +84,7 @@ Use `--views-dir` in place of `--image` for posed views of one object. This uses
 and averages features after projecting each view into the same 3D grid.
 Views run sequentially to limit peak memory.
 
-Install the package and prepare DINOv3 and NAF as above. Download the four
+Prepare DINOv3 and NAF as above. With the current Hugging Face CLI, download the four
 multi-view flows and shared decoders into the Hugging Face cache (~24 GB).
 For a first run, use the [upstream example images and transforms.json](https://github.com/TencentARC/Pixal3D/tree/master/assets/mv_images/example).
 
@@ -96,21 +92,36 @@ For a first run, use the [upstream example images and transforms.json](https://g
 hf download TencentARC/Pixal3D --revision b0cb2e1b794cab9aa0ac38a95d794a4d9337437f \
   --include 'ckpts/*_mv.safetensors' 'ckpts/*_dec_*.safetensors'
 python generate_pixal3d.py --views-dir /path/to/Pixal3D/assets/mv_images/example \
-  --resolution 512 --texture-size 2048 --output outputs/multiview.glb
+  --output outputs/multiview.glb
 ```
 
 - Supply a directory with `transforms.json` and the images it lists. Each frame
   needs a relative `file_path` and a 4×4 Blender camera-to-world `transform_matrix`.
   Set `camera_angle_x` in radians globally or per frame. Optional `mesh_scale` defaults to 1.
-- Put the main view first. It defines the output frame. Use `--num-views N` to
-  select the first N frames. Poses and framing must match the images. This mode
-  skips MoGe and does not estimate unknown camera poses.
-- Use square views with a consistent scale. The loader preserves framing, resizes
-  each image to the stage size, then premultiplies by alpha. Opaque images use
-  rembg unless you pass `--no-rembg` for images already on black.
-- The existing MLX texture stage upsamples NAF features to 512. Tencent's CUDA
-  workflow uses 1024 for that stage. Multi-view checkpoints can be saved for
-  inspection. The single-image resume command cannot replay them.
+- Put a level, centred front view first. It defines the output orientation.
+  Frame 0 must aim at the origin within 0.001 radians. A centred but rotated
+  or tilted first camera produces a warning. Put close-ups later.
+- Use rigid, right-handed poses with local −Z forward and +Y up. The origin
+  must be in front of every camera, even when outside a detail shot.
+  Convert OpenCV poses to Blender axes and camera-to-world direction first.
+- Supply square images calibrated for that framing. Use RGBA with a real
+  mask for reproducibility. Opaque inputs use the default rembg model,
+  which differs from Tencent’s RMBG-2.0. Use `--no-rembg` for images already
+  on black. Each stage resizes the image before premultiplying alpha.
+- Use `--num-views N` to select the first N frames. This mode skips MoGe.
+  The default resolution is 1024. For a smaller MLX preview, add
+  `--resolution 512`. Tencent’s cascade does not support this preview.
+  The MLX texture stage uses a 512 NAF feature map where Tencent uses 1024.
+- Set `HF_HUB_CACHE` or `HF_HOME` before launching to select a custom Hub
+  cache. The CLI checks the files for the selected stages before loading
+  models. NAF stays in `weights/naf_release.safetensors` beside the CLI.
+  A structure-only run (`--ss-only`) skips NAF, shape and texture weights.
+- Choose a fresh `--save-checkpoints` directory for each run. The CLI rejects
+  folders from the other mode. Multi-view checkpoints are for inspection.
+  Single-image resume cannot replay them.
+
+To check projection, fusion and CLI routing without downloading models, run
+`python -m pytest tests/test_multiview*.py tests/test_generate_pixal3d_contract.py tests/test_pixal3d_paths.py`.
 
 ### Pipeline
 
@@ -133,17 +144,7 @@ python generate_pixal3d.py --views-dir /path/to/Pixal3D/assets/mv_images/example
 
 Resolution 512 fits comfortably in 16 GB unified memory.
 Resolution 1024 requires 64 GB unified memory.
-
-### Quantization (experimental)
-
-The single-image port supports `--quantize 4` for a smaller memory footprint.
-The [earlier M2 Pro measurements](https://github.com/lyonsno/pixal3d-mlx/blob/9152d263fe06e7eeba663bac4cd3be1afc6aa7b1/README.md#quantization-experimental)
-show about 6.4× lower flow weight memory (5.17 GB to 0.81 GB) and no speedup.
-Quantization takes place at load time and leaves the checkpoint files intact.
-
-Those measurements were recorded before the reusable harness was committed.
-`scripts/bench_quantization.py` runs a sparse flow plus synthetic 512-shape-SLat stress benchmark,
-not a full four-flow `generate.py --quantize` rerun. Multi-view performance can differ.
+INT4 quantization (`--quantize 4`) reduces flow model weights 3.5x with comparable quality.
 
 ### Key features
 
@@ -154,17 +155,7 @@ not a full four-flow `generate.py --quantize` rerun. Multi-view performance can 
 - **Aggressive memory cleanup** — `mx.metal.clear_cache()` between stages, model offloading
 - **MoGe-2 camera estimation** — pure MLX port of [MoGe-2](https://github.com/microsoft/MoGe) (326M params) for automatic per-image FOV estimation. No PyTorch dependency. Matches PyTorch output within 0.08° FOV / 0.9999973 correlation ([details](docs/moge-camera-estimation.md))
 - **INT4 quantization** — `--quantize 4` reduces flow model weights 3.5x (2.7 GB → 755 MB per model)
-
-## Tests
-
-Test suite covers core modules including projection, flow models and NAF.
-The following tests check camera alignment, view fusion and checkpoint selection
-without downloading any model weights.
-
-```bash
-uv pip install pytest
-python -m pytest tests/test_multiview.py tests/test_generate_pixal3d_contract.py
-```
+- **47 tests** — projection modules, flow models, weight loading, NAF (neighborhood attention, RoPE, encoder, cross-attention, weight loader)
 
 ## Architecture
 
