@@ -15,7 +15,7 @@ class ReachedSampler(Exception):
 
 
 @pytest.mark.parametrize("bits", [0, 4, 8])
-def test_ss_entrypoint_preserves_conditioning_and_packed_weights(monkeypatch, bits):
+def test_ss_entrypoint_preserves_conditioning_and_packed_weights(monkeypatch, bits, pixal_cache):
     """The actual CLI must deliver fp32 context and executable packed weights."""
     import trellmlx.models.dinov3 as dinov3
     import trellmlx.models.naf as naf
@@ -78,7 +78,7 @@ def test_ss_entrypoint_preserves_conditioning_and_packed_weights(monkeypatch, bi
 
 
 @pytest.mark.parametrize("resolution", [512, 1024])
-def test_resume_texture_projection_uses_checkpoint_resolution(monkeypatch, resolution):
+def test_resume_texture_projection_uses_checkpoint_resolution(monkeypatch, resolution, pixal_cache):
     import generate
     import resume_pixal3d
     import trellmlx.checkpoint as checkpoint
@@ -131,9 +131,11 @@ def test_resume_texture_projection_uses_checkpoint_resolution(monkeypatch, resol
         resume_pixal3d.main()
 
 
-@pytest.mark.parametrize("resolution", [512, 1024])
-@pytest.mark.parametrize("multi", [False, True])
-def test_hr_and_texture_projection_follow_actual_latent_grid(monkeypatch, resolution, multi):
+@pytest.mark.parametrize("resolution,multi,ss_only", [
+    (512, False, False), (512, True, False), (1024, False, False),
+    (1024, True, False), (512, True, True),
+])
+def test_hr_and_texture_projection_follow_actual_latent_grid(monkeypatch, resolution, multi, ss_only, pixal_cache):
     """Replay main through texture sampling with tiny stage stand-ins.
 
     Upstream Pixal3DImageTo3DPipeline.run derives both projection overrides
@@ -203,11 +205,13 @@ def test_hr_and_texture_projection_follow_actual_latent_grid(monkeypatch, resolu
         return mx.zeros_like(noise)
 
     source = ["--views-dir", "views"] if multi else ["--image", "unused.png", "--no-moge"]
+    if ss_only:
+        source.append("--ss-only")
     monkeypatch.setattr(sys, "argv", ["generate_pixal3d.py", *source, "--resolution", str(resolution)])
     monkeypatch.setattr(generate_pixal3d, "load_views", lambda *a, **k: bundle)
     monkeypatch.setattr(dinov3, "DINOv3ViT", lambda: object())
     monkeypatch.setattr(dinov3, "load_dinov3_weights", lambda *a, **k: 0)
-    monkeypatch.setattr(naf, "NAF", lambda: object())
+    monkeypatch.setattr(naf, "NAF", lambda: pytest.fail("NAF in SS") if ss_only else object())
     monkeypatch.setattr(naf_loader, "load_naf_weights", lambda *a, **k: None)
     monkeypatch.setattr(weight_loader, "load_weights", lambda model, path, **k: weights.append(path))
     monkeypatch.setattr(pixal_flow, "Pixal3DSparseStructureFlowModel", lambda **k: nn.Linear(1, 1))
@@ -222,5 +226,10 @@ def test_hr_and_texture_projection_follow_actual_latent_grid(monkeypatch, resolu
     monkeypatch.setattr(generate, "_cleanup_and_simplify_mesh", lambda v, f, **k: (v, f))
     # Preprocessing is exercised in test_pixal3d_conditioning_inputs.py.
     monkeypatch.setattr(generate_pixal3d, "prepare_conditioning_image", lambda image, output, no_rembg=False: image)
+    if ss_only:
+        generate_pixal3d.main()
+        assert stage_settings == [(512, False, None)]
+        assert len(weights) == 2
+        return
     with pytest.raises(ReachedSampler):
         generate_pixal3d.main()

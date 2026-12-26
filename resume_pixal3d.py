@@ -46,6 +46,12 @@ def main():
     if has_checkpoint(args.ckpt, "multiview"):
         parser.error("Multi-view checkpoints cannot be resumed with a single image")
 
+    from trellmlx.pixal3d_paths import resolve_weights
+    try:
+        weights = resolve_weights(resume=True)
+    except OSError as exc:
+        parser.error(str(exc))
+
     mx.random.seed(args.seed)
     mx.metal.reset_peak_memory()
     t_total = time.perf_counter()
@@ -68,11 +74,6 @@ def main():
         print("  WARNING: checkpoint has no camera.json; resumed stages use the default FOV, "
               "not the camera that produced the shape.", flush=True)
 
-    HF_PIXAL3D = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--TencentARC--Pixal3D/"
-        "snapshots/0b31f9160aa400719af409098bff7936a932f726/ckpts/"
-    )
-
     # === Load checkpoint ===
     print("=== Loading shape_latent checkpoint ===", flush=True)
     ckpt = load_checkpoint(args.ckpt, 'shape_latent')
@@ -87,9 +88,8 @@ def main():
     print("\n=== Stage 3: Decode Shape ===", flush=True)
     from trellmlx.models.shape_slat_decoder import SLatDecoder
 
-    shape_dec_ckpt = HF_PIXAL3D + "shape_dec_next_dc_f16c32_fp16.safetensors"
     shape_decoder = SLatDecoder(out_channels=7, pred_subdiv=True)
-    load_weights(shape_decoder, shape_dec_ckpt, verbose=False)
+    load_weights(shape_decoder, weights["shape_decoder"], verbose=False)
 
     t0 = time.perf_counter()
     dec_out, dec_coords, shape_subs = shape_decoder(
@@ -133,18 +133,10 @@ def main():
     from trellmlx.models.naf import NAF as NAFModel
     from trellmlx.models.naf_loader import load_naf_weights
 
-    DINOV3_WEIGHTS = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--facebook--dinov3-vitl16-pretrain-lvd1689m/snapshots/"
-    )
-    if os.path.isdir(DINOV3_WEIGHTS):
-        snapshots = [d for d in os.listdir(DINOV3_WEIGHTS) if not d.startswith(".")]
-        if snapshots:
-            DINOV3_WEIGHTS = os.path.join(DINOV3_WEIGHTS, snapshots[0])
-
     dinov3 = DINOv3ViT()
-    load_dinov3_weights(dinov3, DINOV3_WEIGHTS)
+    load_dinov3_weights(dinov3, weights["dino"])
     naf = NAFModel()
-    load_naf_weights(naf, os.path.join(os.path.dirname(__file__), "weights", "naf_release.safetensors"), verbose=False)
+    load_naf_weights(naf, weights["naf"], verbose=False)
     print("  Loaded.", flush=True)
 
     # === Stage 4: Texture SLat ===
@@ -173,7 +165,7 @@ def main():
         num_blocks=30, mlp_hidden=8192,
         context_channels=1024, proj_in_channels=2048,
     )
-    load_weights(tex_flow, HF_PIXAL3D + "slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors", verbose=False)
+    load_weights(tex_flow, weights["tex_flow"], verbose=False)
 
     shape_cond = _normalize_slat(hr_slat)
     mx.eval(shape_cond)
@@ -201,16 +193,8 @@ def main():
     # === Stage 5: Texture Decode ===
     print("\n=== Stage 5: Texture Decode ===", flush=True)
 
-    tex_dec_ckpt = HF_PIXAL3D + "tex_dec_next_dc_f16c32_fp16.safetensors"
-    if not os.path.exists(tex_dec_ckpt):
-        HF_4B = os.path.expanduser(
-            "~/.cache/huggingface/hub/models--microsoft--TRELLIS.2-4B/"
-            "snapshots/af44b45f2e35a493886929c6d786e563ec68364d/ckpts/"
-        )
-        tex_dec_ckpt = HF_4B + "tex_dec_next_dc_f16c32_fp16.safetensors"
-
     tex_decoder = SLatDecoder(out_channels=6, pred_subdiv=False)
-    load_weights(tex_decoder, tex_dec_ckpt, verbose=False)
+    load_weights(tex_decoder, weights["tex_decoder"], verbose=False)
 
     t0 = time.perf_counter()
     tex_out, tex_coords = tex_decoder(

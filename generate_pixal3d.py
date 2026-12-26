@@ -21,7 +21,7 @@ import mlx.core as mx
 import numpy as np
 from PIL import Image
 
-from trellmlx.multiview import MV_REVISION, ViewSet, extract_multiview, load_views
+from trellmlx.multiview import ViewSet, extract_multiview, load_views
 
 
 # === Normalization constants from Pixal3D pipeline.json ===
@@ -336,14 +336,17 @@ def main():
             parser.error("Cannot mix single-image and multi-view checkpoints. "
                          "Choose a fresh --save-checkpoints directory.")
 
+    from trellmlx.pixal3d_paths import resolve_weights
+    try:
+        weights = resolve_weights(multi=bool(args.views_dir), ss_only=args.ss_only)
+    except OSError as exc:
+        parser.error(str(exc))
+
     mx.random.seed(args.seed)
     t_total = time.perf_counter()
     mx.metal.reset_peak_memory()
 
     if args.views_dir:
-        from huggingface_hub.constants import HF_HUB_CACHE
-        HF_PIXAL3D = os.path.join(HF_HUB_CACHE, "models--TencentARC--Pixal3D", "snapshots",
-                                 MV_REVISION, "ckpts", "")
         try:
             cond_image = load_views(args.views_dir, args.num_views, remove_background=not args.no_rembg)
         except (ValueError, OSError, TypeError) as exc:
@@ -373,16 +376,6 @@ def main():
             print(f"Default FOV: {math.degrees(camera_params['camera_angle_x']):.1f} deg, "
                   f"distance: {camera_params['distance']:.4f}")
 
-        # Resolve checkpoint paths
-        HF_PIXAL3D = os.path.expanduser(
-            "~/.cache/huggingface/hub/models--TencentARC--Pixal3D/"
-            "snapshots/0b31f9160aa400719af409098bff7936a932f726/ckpts/"
-        )
-
-    def flow_path(stem):
-        suffix = "_mv" if args.views_dir else ""
-        return HF_PIXAL3D + stem + suffix + ".safetensors"
-
     from trellmlx.weight_loader import load_weights
     from trellmlx.samplers import flow_euler_sample
     from trellmlx.cleanup import cleanup_model, cleanup
@@ -401,28 +394,20 @@ def main():
     print("=== Loading DINOv3 backbone ===", flush=True)
     from trellmlx.models.dinov3 import DINOv3ViT, load_dinov3_weights
 
-    DINOV3_WEIGHTS = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--facebook--dinov3-vitl16-pretrain-lvd1689m/"
-        "snapshots/"
-    )
-    if os.path.isdir(DINOV3_WEIGHTS):
-        snapshots = [d for d in os.listdir(DINOV3_WEIGHTS) if not d.startswith(".")]
-        if snapshots:
-            DINOV3_WEIGHTS = os.path.join(DINOV3_WEIGHTS, snapshots[0])
-
     dinov3 = DINOv3ViT()
-    num_loaded = load_dinov3_weights(dinov3, DINOV3_WEIGHTS)
+    num_loaded = load_dinov3_weights(dinov3, weights["dino"])
     print(f"  DINOv3 loaded ({num_loaded} arrays).", flush=True)
 
-    # === NAF upsampler (shared across stages that need it) ===
-    print("=== Loading NAF upsampler ===", flush=True)
-    from trellmlx.models.naf import NAF as NAFModel
-    from trellmlx.models.naf_loader import load_naf_weights
+    # Keep full-run initialization (and its RNG draws) in the original order.
+    if not args.ss_only:
+        # === NAF upsampler (shared across stages that need it) ===
+        print("=== Loading NAF upsampler ===", flush=True)
+        from trellmlx.models.naf import NAF as NAFModel
+        from trellmlx.models.naf_loader import load_naf_weights
 
-    NAF_WEIGHTS = os.path.join(os.path.dirname(__file__), "weights", "naf_release.safetensors")
-    naf = NAFModel()
-    load_naf_weights(naf, NAF_WEIGHTS, verbose=False)
-    print("  NAF loaded (37 params, 2.7MB).", flush=True)
+        naf = NAFModel()
+        load_naf_weights(naf, weights["naf"], verbose=False)
+        print("  NAF loaded (37 params, 2.7MB).", flush=True)
 
     # === Stage 1: Sparse Structure (proj) ===
     print("\n=== Stage 1: Sparse Structure (proj) ===", flush=True)
@@ -443,7 +428,7 @@ def main():
         context_channels=1024, proj_in_channels=1024,
         resolution=16,
     )
-    load_weights(ss_flow, flow_path("ss_flow_img_dit_1_3B_64_bf16"), verbose=False)
+    load_weights(ss_flow, weights["ss_flow"], verbose=False)
     if args.quantize:
         from trellmlx.quantize import quantize_model
         quantize_model(ss_flow, bits=args.quantize)
@@ -468,17 +453,8 @@ def main():
     print(f"  Sampled: {time.perf_counter()-t0:.1f}s", flush=True)
 
     # Decode sparse structure
-    # Use TRELLIS.2 decoder (same architecture, different checkpoint)
-    HF_LARGE = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--microsoft--TRELLIS-image-large/"
-        "snapshots/25e0d31ffbebe4b5a97464dd851910efc3002d96/ckpts/"
-    )
-    ss_dec_ckpt = HF_PIXAL3D + "ss_dec_conv3d_16l8_fp16.safetensors"
-    if not os.path.exists(ss_dec_ckpt):
-        ss_dec_ckpt = HF_LARGE + "ss_dec_conv3d_16l8_fp16.safetensors"
-
     ss_dec = SparseStructureDecoder()
-    load_weights(ss_dec, ss_dec_ckpt, verbose=False)
+    load_weights(ss_dec, weights["ss_decoder"], verbose=False)
 
     logits = ss_dec(z_s.astype(mx.float32))
     mx.eval(logits)
@@ -539,7 +515,7 @@ def main():
         num_blocks=30, mlp_hidden=8192,
         context_channels=1024, proj_in_channels=2048,
     )
-    load_weights(lr_slat_flow, flow_path("slat_flow_img2shape_dit_1_3B_512_bf16"), verbose=False)
+    load_weights(lr_slat_flow, weights["lr_flow"], verbose=False)
     if args.quantize:
         quantize_model(lr_slat_flow, bits=args.quantize)
 
@@ -564,9 +540,8 @@ def main():
     # === Stage 2b: Upsample to HR coordinates ===
     print("\n=== Stage 2b: Upsample → HR coordinates ===", flush=True)
 
-    shape_dec_ckpt = HF_PIXAL3D + "shape_dec_next_dc_f16c32_fp16.safetensors"
     decoder = SLatDecoder(out_channels=7, pred_subdiv=True)
-    load_weights(decoder, shape_dec_ckpt, verbose=False)
+    load_weights(decoder, weights["shape_decoder"], verbose=False)
 
     t0 = time.perf_counter()
     hr_coords_raw = decoder.upsample(lr_slat, mx.array(lr_coords_4d), upsample_times=4)
@@ -618,7 +593,7 @@ def main():
         num_blocks=30, mlp_hidden=8192,
         context_channels=1024, proj_in_channels=2048,
     )
-    load_weights(hr_slat_flow, flow_path("slat_flow_img2shape_dit_1_3B_1024_bf16"), verbose=False)
+    load_weights(hr_slat_flow, weights["hr_flow"], verbose=False)
     if args.quantize:
         quantize_model(hr_slat_flow, bits=args.quantize)
 
@@ -657,7 +632,7 @@ def main():
     print("\n=== Stage 3: Decode Shape ===", flush=True)
 
     shape_decoder = SLatDecoder(out_channels=7, pred_subdiv=True)
-    load_weights(shape_decoder, shape_dec_ckpt, verbose=False)
+    load_weights(shape_decoder, weights["shape_decoder"], verbose=False)
 
     t0 = time.perf_counter()
     dec_out, dec_coords, shape_subs = shape_decoder(
@@ -733,7 +708,7 @@ def main():
         num_blocks=30, mlp_hidden=8192,
         context_channels=1024, proj_in_channels=2048,
     )
-    load_weights(tex_flow, flow_path("slat_flow_imgshape2tex_dit_1_3B_1024_bf16"), verbose=False)
+    load_weights(tex_flow, weights["tex_flow"], verbose=False)
     if args.quantize:
         quantize_model(tex_flow, bits=args.quantize)
 
@@ -777,17 +752,8 @@ def main():
     # === Stage 5: Texture Decode ===
     print("\n=== Stage 5: Texture Decode ===", flush=True)
 
-    tex_dec_ckpt = HF_PIXAL3D + "tex_dec_next_dc_f16c32_fp16.safetensors"
-    if not os.path.exists(tex_dec_ckpt):
-        # Fall back to TRELLIS.2 tex decoder if Pixal3D's isn't downloaded yet
-        HF_4B = os.path.expanduser(
-            "~/.cache/huggingface/hub/models--microsoft--TRELLIS.2-4B/"
-            "snapshots/af44b45f2e35a493886929c6d786e563ec68364d/ckpts/"
-        )
-        tex_dec_ckpt = HF_4B + "tex_dec_next_dc_f16c32_fp16.safetensors"
-
     tex_decoder = SLatDecoder(out_channels=6, pred_subdiv=False)
-    load_weights(tex_decoder, tex_dec_ckpt, verbose=False)
+    load_weights(tex_decoder, weights["tex_decoder"], verbose=False)
 
     t0 = time.perf_counter()
     tex_out, tex_coords = tex_decoder(
