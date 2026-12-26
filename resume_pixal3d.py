@@ -42,6 +42,8 @@ def main():
     parser.add_argument("--no-cleanup", action="store_true")
     parser.add_argument("--keep-largest", action="store_true")
     args = parser.parse_args()
+    if os.path.isfile(os.path.join(args.ckpt, "multiview.json")):
+        parser.error("Multi-view checkpoints cannot be resumed with a single image")
 
     mx.random.seed(args.seed)
     mx.metal.reset_peak_memory()

@@ -37,12 +37,15 @@ source .venv/bin/activate
 uv pip install -e .
 
 # Hugging Face auth (needed for gated DINOv3 weights):
-huggingface-cli login
+hf auth login
 # Request access: https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m
 
-# Download model weights (~24 GB for Pixal3D, ~1 GB for DINOv3):
-huggingface-cli download TencentARC/Pixal3D
-huggingface-cli download facebook/dinov3-vitl16-pretrain-lvd1689m
+# Shared encoder (~1 GB):
+hf download facebook/dinov3-vitl16-pretrain-lvd1689m
+# For single-image inference, use the snapshot expected by generate_pixal3d.py.
+# For multi-view only, skip this download and use the command below instead.
+hf download TencentARC/Pixal3D --revision 0b31f9160aa400719af409098bff7936a932f726 \
+  --include 'ckpts/*.safetensors'
 
 # Download and convert NAF weights (~3 MB, needs torch for one-time conversion):
 mkdir -p weights
@@ -74,6 +77,41 @@ PYTHONPATH=. python generate_pixal3d.py --image photo.png --output mesh.glb --te
 PYTHONPATH=. python resume_pixal3d.py --image photo.png --ckpt outputs/ckpt_dir --output mesh.glb
 ```
 
+The separate TRELLIS.2 CLI (`generate.py`) uses `hf download microsoft/TRELLIS.2-4B`
+and `hf download microsoft/TRELLIS-image-large`. The Pixal3D snapshots above and
+below include their shared decoders.
+
+### Multi-view inference
+
+Use `--views-dir` in place of `--image` for posed views of one object. This uses
+[TencentARC's multi-view models](https://github.com/TencentARC/Pixal3D#multi-view-inference)
+and averages features after projecting each view into the same 3D grid.
+Views run sequentially to limit peak memory.
+
+Install the package and prepare DINOv3 and NAF as above. Download the four
+multi-view flows and shared decoders into the Hugging Face cache (~24 GB).
+For a first run, use the [upstream example images and transforms.json](https://github.com/TencentARC/Pixal3D/tree/master/assets/mv_images/example).
+
+```bash
+hf download TencentARC/Pixal3D --revision b0cb2e1b794cab9aa0ac38a95d794a4d9337437f \
+  --include 'ckpts/*_mv.safetensors' 'ckpts/*_dec_*.safetensors'
+python generate_pixal3d.py --views-dir /path/to/Pixal3D/assets/mv_images/example \
+  --resolution 512 --texture-size 2048 --output outputs/multiview.glb
+```
+
+- Supply a directory with `transforms.json` and the images it lists. Each frame
+  needs a relative `file_path` and a 4×4 Blender camera-to-world `transform_matrix`.
+  Set `camera_angle_x` in radians globally or per frame. Optional `mesh_scale` defaults to 1.
+- Put the main view first. It defines the output frame. Use `--num-views N` to
+  select the first N frames. Poses and framing must match the images. This mode
+  skips MoGe and does not estimate unknown camera poses.
+- Use square views with a consistent scale. The loader preserves framing, resizes
+  each image to the stage size, then premultiplies by alpha. Opaque images use
+  rembg unless you pass `--no-rembg` for images already on black.
+- The existing MLX texture stage upsamples NAF features to 512. Tencent's CUDA
+  workflow uses 1024 for that stage. Multi-view checkpoints can be saved for
+  inspection. The single-image resume command cannot replay them.
+
 ### Pipeline
 
 1. **Image conditioning** — DINOv3 ViT-L/16 + NAF feature upsampling + ProjGrid 3D projection
@@ -95,7 +133,17 @@ PYTHONPATH=. python resume_pixal3d.py --image photo.png --ckpt outputs/ckpt_dir 
 
 Resolution 512 fits comfortably in 16 GB unified memory.
 Resolution 1024 requires 64 GB unified memory.
-INT4 quantization (`--quantize 4`) reduces flow model weights 3.5x with comparable quality.
+
+### Quantization (experimental)
+
+The single-image port supports `--quantize 4` for a smaller memory footprint.
+The [earlier M2 Pro measurements](https://github.com/lyonsno/pixal3d-mlx/blob/9152d263fe06e7eeba663bac4cd3be1afc6aa7b1/README.md#quantization-experimental)
+show about 6.4× lower flow weight memory (5.17 GB to 0.81 GB) and no speedup.
+Quantization takes place at load time and leaves the checkpoint files intact.
+
+Those measurements were recorded before the reusable harness was committed.
+`scripts/bench_quantization.py` runs a sparse flow plus synthetic 512-shape-SLat stress benchmark,
+not a full four-flow `generate.py --quantize` rerun. Multi-view performance can differ.
 
 ### Key features
 
@@ -106,7 +154,17 @@ INT4 quantization (`--quantize 4`) reduces flow model weights 3.5x with comparab
 - **Aggressive memory cleanup** — `mx.metal.clear_cache()` between stages, model offloading
 - **MoGe-2 camera estimation** — pure MLX port of [MoGe-2](https://github.com/microsoft/MoGe) (326M params) for automatic per-image FOV estimation. No PyTorch dependency. Matches PyTorch output within 0.08° FOV / 0.9999973 correlation ([details](docs/moge-camera-estimation.md))
 - **INT4 quantization** — `--quantize 4` reduces flow model weights 3.5x (2.7 GB → 755 MB per model)
-- **47 tests** — projection modules, flow models, weight loading, NAF (neighborhood attention, RoPE, encoder, cross-attention, weight loader)
+
+## Tests
+
+Test suite covers core modules including projection, flow models and NAF.
+The following tests check camera alignment, view fusion and checkpoint selection
+without downloading any model weights.
+
+```bash
+uv pip install pytest
+python -m pytest tests/test_multiview.py tests/test_generate_pixal3d_contract.py
+```
 
 ## Architecture
 

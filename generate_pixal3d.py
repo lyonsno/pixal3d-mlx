@@ -21,6 +21,8 @@ import mlx.core as mx
 import numpy as np
 from PIL import Image
 
+from trellmlx.multiview import MV_REVISION, ViewSet, extract_multiview, load_views
+
 
 # === Normalization constants from Pixal3D pipeline.json ===
 # (These will be loaded from the actual pipeline.json when available)
@@ -183,22 +185,25 @@ def extract_proj_features(image_path, dinov3_model, grid_resolution, image_size,
         naf_model=naf_model,
     )
 
-    # Load and preprocess image
-    img = Image.open(image_path).convert("RGB")
-    if not no_rembg:
-        try:
-            from trellmlx.preprocess import preprocess_image as rembg_preprocess
-            img = rembg_preprocess(image_path, crop_scale=PIXAL3D_CROP_SCALE)
-        except ImportError:
-            pass
+    if isinstance(image_path, ViewSet):
+        z_global, z_proj = extract_multiview(extractor, image_path, image_size)
+    else:
+        # Load and preprocess image
+        img = Image.open(image_path).convert("RGB")
+        if not no_rembg:
+            try:
+                from trellmlx.preprocess import preprocess_image as rembg_preprocess
+                img = rembg_preprocess(image_path, crop_scale=PIXAL3D_CROP_SCALE)
+            except ImportError:
+                pass
 
-    img_tensor = preprocess_image(img, size=image_size)
+        img_tensor = preprocess_image(img, size=image_size)
 
-    fov = mx.array([camera_params['camera_angle_x']])
-    dist = mx.array([camera_params['distance']])
-    scale = mx.array([camera_params['mesh_scale']])
+        fov = mx.array([camera_params['camera_angle_x']])
+        dist = mx.array([camera_params['distance']])
+        scale = mx.array([camera_params['mesh_scale']])
 
-    z_global, z_proj = extractor(img_tensor, fov, dist, scale)
+        z_global, z_proj = extractor(img_tensor, fov, dist, scale)
     mx.eval(z_global, z_proj)
 
     cond = {'global': z_global, 'proj': z_proj}
@@ -271,7 +276,10 @@ def index_proj_by_coords(cond, neg_cond, coords_4d, grid_resolution, target_dim=
 
 def main():
     parser = argparse.ArgumentParser(description="Pixal3D on MLX: Image to 3D")
-    parser.add_argument("--image", required=True, help="Input image path")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--image", help="Input image path")
+    source.add_argument("--views-dir", "--views_dir", help="Directory with posed images and transforms.json")
+    parser.add_argument("--num-views", "--num_views", type=int, help="Use the first N posed views")
     parser.add_argument("--output", default="/tmp/pixal3d-mlx-mesh.glb")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--fov", type=float, default=-1.0,
@@ -294,6 +302,11 @@ def main():
     parser.add_argument("--ss-only", action="store_true",
                         help="Run only sparse structure stage (for debugging)")
     args = parser.parse_args()
+
+    if args.num_views is not None and not args.views_dir:
+        parser.error("--num-views requires --views-dir")
+    if args.views_dir and (args.fov != -1 or args.no_moge or args.resume):
+        parser.error("--views-dir uses transforms.json and does not support --fov, --no-moge or --resume")
 
     # Redirect --resume to the dedicated resume script
     if args.resume:
@@ -320,33 +333,48 @@ def main():
     t_total = time.perf_counter()
     mx.metal.reset_peak_memory()
 
-    # One preprocessed image feeds MoGe and every stage (upstream inference.py:192-215)
-    cond_image = prepare_conditioning_image(args.image, args.output, no_rembg=args.no_rembg)
-
-    # Camera parameters: manual FOV > MoGe auto > default
-    if args.fov > 0:
-        camera_params = get_default_camera_params(fov_rad=args.fov)
-        print(f"Manual FOV: {math.degrees(args.fov):.1f} deg, distance: {camera_params['distance']:.4f}")
-    elif not args.no_moge:
+    if args.views_dir:
+        from huggingface_hub.constants import HF_HUB_CACHE
+        HF_PIXAL3D = os.path.join(HF_HUB_CACHE, "models--TencentARC--Pixal3D", "snapshots",
+                                 MV_REVISION, "ckpts", "")
         try:
-            print("=== MoGe-2 Camera Estimation (MLX) ===", flush=True)
-            from trellmlx.moge_camera import estimate_camera_params_mlx
-            camera_params = estimate_camera_params_mlx(cond_image)
-        except Exception as e:
-            print(f"  MoGe unavailable ({e}), falling back to default FOV.", flush=True)
+            cond_image = load_views(args.views_dir, args.num_views, remove_background=not args.no_rembg)
+        except (ValueError, OSError, TypeError) as exc:
+            parser.error(f"Invalid multi-view input: {exc}")
+        camera_params = None
+        print(f"  Multi-view: {len(cond_image.views)} posed images, average fusion", flush=True)
+    else:
+        # One preprocessed image feeds MoGe and every stage (upstream inference.py:192-215)
+        cond_image = prepare_conditioning_image(args.image, args.output, no_rembg=args.no_rembg)
+
+        # Camera parameters: manual FOV > MoGe auto > default
+        if args.fov > 0:
+            camera_params = get_default_camera_params(fov_rad=args.fov)
+            print(f"Manual FOV: {math.degrees(args.fov):.1f} deg, distance: {camera_params['distance']:.4f}")
+        elif not args.no_moge:
+            try:
+                print("=== MoGe-2 Camera Estimation (MLX) ===", flush=True)
+                from trellmlx.moge_camera import estimate_camera_params_mlx
+                camera_params = estimate_camera_params_mlx(cond_image)
+            except Exception as e:
+                print(f"  MoGe unavailable ({e}), falling back to default FOV.", flush=True)
+                camera_params = get_default_camera_params()
+                print(f"Default FOV: {math.degrees(camera_params['camera_angle_x']):.1f} deg, "
+                      f"distance: {camera_params['distance']:.4f}")
+        else:
             camera_params = get_default_camera_params()
             print(f"Default FOV: {math.degrees(camera_params['camera_angle_x']):.1f} deg, "
                   f"distance: {camera_params['distance']:.4f}")
-    else:
-        camera_params = get_default_camera_params()
-        print(f"Default FOV: {math.degrees(camera_params['camera_angle_x']):.1f} deg, "
-              f"distance: {camera_params['distance']:.4f}")
 
-    # Resolve checkpoint paths
-    HF_PIXAL3D = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--TencentARC--Pixal3D/"
-        "snapshots/0b31f9160aa400719af409098bff7936a932f726/ckpts/"
-    )
+        # Resolve checkpoint paths
+        HF_PIXAL3D = os.path.expanduser(
+            "~/.cache/huggingface/hub/models--TencentARC--Pixal3D/"
+            "snapshots/0b31f9160aa400719af409098bff7936a932f726/ckpts/"
+        )
+
+    def flow_path(stem):
+        suffix = "_mv" if args.views_dir else ""
+        return HF_PIXAL3D + stem + suffix + ".safetensors"
 
     from trellmlx.weight_loader import load_weights
     from trellmlx.samplers import flow_euler_sample
@@ -355,7 +383,12 @@ def main():
 
     ckpt_dir = args.save_checkpoints
     save_ckpts = ckpt_dir is not None
-    if save_ckpts:
+    if save_ckpts and args.views_dir:
+        save_checkpoint(ckpt_dir, "multiview", count=len(cond_image.views),
+                        mesh_scale=cond_image.mesh_scale,
+                        transforms=np.stack([v.transform for v in cond_image.views]),
+                        fov=np.array([v.fov for v in cond_image.views]))
+    elif save_ckpts:
         save_checkpoint(ckpt_dir, "camera", **{k: float(camera_params[k]) for k in ("camera_angle_x", "distance", "mesh_scale")})
 
     # === DINOv3 backbone (shared across stages) ===
@@ -404,7 +437,7 @@ def main():
         context_channels=1024, proj_in_channels=1024,
         resolution=16,
     )
-    load_weights(ss_flow, HF_PIXAL3D + "ss_flow_img_dit_1_3B_64_bf16.safetensors", verbose=False)
+    load_weights(ss_flow, flow_path("ss_flow_img_dit_1_3B_64_bf16"), verbose=False)
     if args.quantize:
         from trellmlx.quantize import quantize_model
         quantize_model(ss_flow, bits=args.quantize)
@@ -500,7 +533,7 @@ def main():
         num_blocks=30, mlp_hidden=8192,
         context_channels=1024, proj_in_channels=2048,
     )
-    load_weights(lr_slat_flow, HF_PIXAL3D + "slat_flow_img2shape_dit_1_3B_512_bf16.safetensors", verbose=False)
+    load_weights(lr_slat_flow, flow_path("slat_flow_img2shape_dit_1_3B_512_bf16"), verbose=False)
     if args.quantize:
         quantize_model(lr_slat_flow, bits=args.quantize)
 
@@ -579,7 +612,7 @@ def main():
         num_blocks=30, mlp_hidden=8192,
         context_channels=1024, proj_in_channels=2048,
     )
-    load_weights(hr_slat_flow, HF_PIXAL3D + "slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors", verbose=False)
+    load_weights(hr_slat_flow, flow_path("slat_flow_img2shape_dit_1_3B_1024_bf16"), verbose=False)
     if args.quantize:
         quantize_model(hr_slat_flow, bits=args.quantize)
 
@@ -694,7 +727,7 @@ def main():
         num_blocks=30, mlp_hidden=8192,
         context_channels=1024, proj_in_channels=2048,
     )
-    load_weights(tex_flow, HF_PIXAL3D + "slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors", verbose=False)
+    load_weights(tex_flow, flow_path("slat_flow_imgshape2tex_dit_1_3B_1024_bf16"), verbose=False)
     if args.quantize:
         quantize_model(tex_flow, bits=args.quantize)
 

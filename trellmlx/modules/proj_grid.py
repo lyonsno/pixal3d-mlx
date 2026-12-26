@@ -12,6 +12,14 @@ import mlx.nn as nn
 import numpy as np
 
 
+FRONT_VIEW = np.array([
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, -1.0, -2.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+], dtype=np.float32)
+
+
 def _grid_sample_bilinear(fmap: mx.array, queries_ndc: mx.array) -> mx.array:
     """Sample features from a 2D feature map at NDC coordinates via bilinear interpolation.
 
@@ -169,14 +177,6 @@ class ProjGrid(nn.Module):
         grid_points = grid_points @ rotation.T
         self._grid_points = mx.array(grid_points.reshape(-1, 3))
 
-        # Default front view transform
-        self._front_view_transform = mx.array(np.array([
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, -1.0, -2.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ], dtype=np.float32))
-
     def __call__(
         self,
         features_map: mx.array,
@@ -199,10 +199,7 @@ class ProjGrid(nn.Module):
         Returns:
             [B, R^3, C] projected features.
         """
-        if BHWC:
-            B = features_map.shape[0]
-        else:
-            B = features_map.shape[0]
+        B = features_map.shape[0]
 
         # Scale grid points
         grid_points = mx.broadcast_to(
@@ -210,17 +207,12 @@ class ProjGrid(nn.Module):
         )
         grid_points = grid_points / mesh_scale[:, None, None] / 2.0
 
-        # Build transform matrix (Pixal3D only uses front-view; custom transform
-        # is not used at inference time, matching upstream's assert)
-        assert transform_matrix is None, "Custom transform_matrix not supported"
-        tm = mx.broadcast_to(
-            self._front_view_transform[None], (B, 4, 4)
-        )
-        # Set camera distance — need mutable copy
-        tm_np = np.array(tm)
-        for b in range(B):
-            tm_np[b, 1, 3] = -float(distance[b])
-        tm = mx.array(tm_np.astype(np.float32))
+        if transform_matrix is None:
+            tm_np = np.broadcast_to(FRONT_VIEW, (B, 4, 4)).copy()
+            tm_np[:, 1, 3] = -np.asarray(distance)
+            tm = mx.array(tm_np)
+        else:
+            tm = transform_matrix
 
         # Project to image coordinates
         image_points, _depth, _valid = project_points_to_image(
