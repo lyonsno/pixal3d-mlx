@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 import math
+import warnings
 from pathlib import Path
 
 import mlx.core as mx
@@ -39,6 +40,46 @@ def _load_image(path, remove_background):
     return rgba
 
 
+# An angular tolerance is independent of the units used for the camera rig.
+MAIN_AIM_TOLERANCE = 1e-3  # radians, about 0.057 degrees
+
+
+def _camera_pose(frame, i):
+    try:
+        camera = np.asarray(frame.get("transform_matrix"), dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Frame {i} needs a numeric 4x4 transform_matrix") from exc
+    if (camera.shape != (4, 4) or not np.isfinite(camera).all()
+            or not np.allclose(camera[3], [0, 0, 0, 1], rtol=0, atol=1e-7)):
+        raise ValueError(f"Frame {i} needs a finite affine 4x4 transform_matrix")
+    rotation = camera[:3, :3]
+    if (not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-4, rtol=0)
+            or abs(np.linalg.det(rotation) - 1) > 1e-4):
+        raise ValueError(f"Frame {i} needs a right-handed rotation without scale or shear")
+
+    eye = camera[:3, 3]
+    distance = math.hypot(*eye)
+    if not 0 < distance < math.inf:
+        raise ValueError(f"Frame {i} needs a finite camera distance greater than zero")
+    # In Blender coordinates the camera looks down -Z. A detail view may
+    # exclude the origin from the image, but it must still be in front.
+    direction = eye / distance
+    back = rotation[:, 2]
+    depth = direction @ back
+    if depth <= 0:
+        raise ValueError(f"Frame {i} must face the object. Check Blender camera-to-world "
+                         "axes (-Z forward, +Y up) and convert OpenCV poses first")
+    if i == 0:
+        angle = math.atan2(np.linalg.norm(np.cross(direction, back)), depth)
+        if angle > MAIN_AIM_TOLERANCE:
+            raise ValueError("Frame 0 must aim at the origin. Put the centred full view "
+                             "first and detail views later")
+        if not np.allclose(rotation, FRONT_VIEW[:3, :3], atol=1e-4, rtol=0):
+            warnings.warn("Frame 0 is not the canonical front view. The result will "
+                          "be oriented relative to this camera.", UserWarning, stacklevel=3)
+    return camera, distance
+
+
 def load_views(directory, num_views=None, remove_background=True):
     """Read upstream transforms.json (Blender camera-to-world, horizontal FOV in radians)."""
     directory = Path(directory).resolve()
@@ -52,7 +93,7 @@ def load_views(directory, num_views=None, remove_background=True):
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("mesh_scale must be finite and positive")
 
-    views = []
+    selected = []
     for i, frame in enumerate(frames[:num_views]):
         if not isinstance(frame, dict) or not isinstance(frame.get("file_path"), str):
             raise ValueError(f"Frame {i} needs a file_path")
@@ -62,14 +103,16 @@ def load_views(directory, num_views=None, remove_background=True):
         fov = float(frame.get("camera_angle_x", data.get("camera_angle_x", 0)))
         if not 0 < fov < math.pi:
             raise ValueError(f"Frame {i} needs camera_angle_x in radians between 0 and pi")
-        camera = np.asarray(frame.get("transform_matrix"), dtype=np.float64)
-        if (camera.shape != (4, 4) or not np.isfinite(camera).all()
-                or not np.allclose(camera[3], [0, 0, 0, 1])
-                or abs(np.linalg.det(camera[:3, :3])) < 1e-8):
-            raise ValueError(f"Frame {i} needs an invertible 4x4 camera transform_matrix")
-        distance = float(np.linalg.norm(camera[:3, 3]))
-        if distance <= 0:
-            raise ValueError(f"Frame {i} camera is at the origin")
+        camera, distance = _camera_pose(frame, i)
+        with Image.open(path) as image:
+            if image.width != image.height:
+                raise ValueError(f"Frame {i} needs a square image. Calibrate the square "
+                                 "framing before supplying the camera pose")
+        selected.append((path, fov, camera, distance))
+
+    # Validate the entire selection before doing any background removal.
+    views = []
+    for i, (path, fov, camera, distance) in enumerate(selected):
         if i == 0:
             # Snap the main camera to the generation frame, preserving relative poses.
             front = FRONT_VIEW.copy()

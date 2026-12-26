@@ -2,6 +2,7 @@
 
 import json
 import sys
+import warnings
 
 import mlx.core as mx
 import numpy as np
@@ -39,13 +40,15 @@ def test_relative_cameras_and_per_frame_fov(posed):
     for frame in data['frames']:
         frame['transform_matrix'] = (rotation @ frame['transform_matrix']).tolist()
     path.write_text(json.dumps(data))
-    views = load_views(posed)
+    with pytest.warns(UserWarning, match="Frame 0"):
+        views = load_views(posed)
     assert views.mesh_scale == 1.5
     assert [v.fov for v in views.views] == [0.6, 0.7]
     assert [v.distance for v in views.views] == [3.0, 3.0]
     np.testing.assert_allclose(views.views[0].transform, FRONT, atol=1e-6)
     np.testing.assert_allclose(views.views[1].transform, SIDE, atol=1e-6)
-    assert len(load_views(posed, 1).views) == 1
+    with pytest.warns(UserWarning, match="Frame 0"):
+        assert len(load_views(posed, 1).views) == 1
 
 
 def test_projected_features_match_front_and_rotate_side():
@@ -120,14 +123,14 @@ def test_opaque_views_matted_once_without_cropping(posed, monkeypatch):
         return image
 
     monkeypatch.setitem(sys.modules, 'rembg', SimpleNamespace(remove=remove))
-    Image.new('RGB', (16, 8), 'red').save(posed / 'a.png')
+    Image.new('RGB', (16, 16), 'red').save(posed / 'a.png')
     views = load_views(posed)
-    assert calls == [(16, 8)]
-    assert views.views[0].image.size == (16, 8)
+    assert calls == [(16, 16)]
+    assert views.views[0].image.size == (16, 16)
     assert views.views[0].image.getpixel((0, 0))[-1] == 75
     views = load_views(posed, remove_background=False)
     assert views.views[0].image.getpixel((0, 0))[-1] == 255
-    assert calls == [(16, 8)]
+    assert calls == [(16, 16)]
 
 
 def test_viewset_conditioning_and_negatives(monkeypatch, posed):
@@ -156,3 +159,58 @@ def test_cannot_resume_multiview_as_single_image(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         resume_pixal3d.main()
     assert exc.value.code == 2
+
+def _set_camera(posed, index, camera):
+    path = posed / "transforms.json"
+    data = json.loads(path.read_text())
+    data["frames"][index]["transform_matrix"] = camera.tolist()
+    path.write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize("distance", [0.3, 3, 30])
+def test_main_view_aim_and_orientation(posed, distance):
+    camera = FRONT.copy()
+    camera[1, 3] = -distance
+    for offset in (0, 0.0009):
+        camera[2, 3] = distance * offset
+        _set_camera(posed, 0, camera)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            load_views(posed)
+
+    for offset in (distance * 0.0011, 0.2):
+        camera[2, 3] = offset
+        _set_camera(posed, 0, camera)
+        with pytest.raises(ValueError, match="Frame 0.*origin"):
+            load_views(posed)
+
+    c, s = np.cos(np.deg2rad(20)), np.sin(np.deg2rad(20))
+    tilt = np.array([[1, 0, 0, 0], [0, c, s, 0], [0, -s, c, 0], [0, 0, 0, 1]])
+    _set_camera(posed, 0, tilt @ FRONT)
+    with pytest.warns(UserWarning, match="Frame 0.*front"):
+        load_views(posed)
+
+
+@pytest.mark.parametrize("bad", [
+    np.diag([-1, 1, 1, 1]), np.diag([2, 1, 1, 1]),
+    np.eye(4) + np.eye(4, k=1) * 0.1, np.diag([1, -1, -1, 1]),
+])
+def test_invalid_axes_in_any_frame(posed, bad):
+    for i in (1, 0):
+        _set_camera(posed, i, FRONT @ bad)
+        with pytest.raises(ValueError, match=f"Frame {i}"):
+            load_views(posed)
+
+
+def test_secondary_detail_view_can_miss_origin(posed):
+    camera = SIDE.copy()
+    camera[2, 3] = 2
+    _set_camera(posed, 1, camera)
+    assert len(load_views(posed).views) == 2
+
+
+def test_non_square_rejected_before_matting(posed, monkeypatch):
+    Image.new("RGB", (16, 8)).save(posed / "b.png")
+    monkeypatch.setattr("trellmlx.multiview._load_image", lambda *a: pytest.fail("too early"))
+    with pytest.raises(ValueError, match="Frame 1.*square"):
+        load_views(posed)
