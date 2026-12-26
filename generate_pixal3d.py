@@ -329,6 +329,13 @@ def main():
         print(f"Resuming via resume_pixal3d.py --ckpt {args.resume}", flush=True)
         sys.exit(subprocess.call(cmd))
 
+    from trellmlx.checkpoint import has_checkpoint, save_checkpoint
+    if args.save_checkpoints:
+        other = "camera" if args.views_dir else "multiview"
+        if has_checkpoint(args.save_checkpoints, other):
+            parser.error("Cannot mix single-image and multi-view checkpoints. "
+                         "Choose a fresh --save-checkpoints directory.")
+
     mx.random.seed(args.seed)
     t_total = time.perf_counter()
     mx.metal.reset_peak_memory()
@@ -379,7 +386,6 @@ def main():
     from trellmlx.weight_loader import load_weights
     from trellmlx.samplers import flow_euler_sample
     from trellmlx.cleanup import cleanup_model, cleanup
-    from trellmlx.checkpoint import save_checkpoint, load_checkpoint, has_checkpoint
 
     ckpt_dir = args.save_checkpoints
     save_ckpts = ckpt_dir is not None

@@ -42,7 +42,8 @@ def main():
     parser.add_argument("--no-cleanup", action="store_true")
     parser.add_argument("--keep-largest", action="store_true")
     args = parser.parse_args()
-    if os.path.isfile(os.path.join(args.ckpt, "multiview.json")):
+    from trellmlx.checkpoint import has_checkpoint, load_checkpoint
+    if has_checkpoint(args.ckpt, "multiview"):
         parser.error("Multi-view checkpoints cannot be resumed with a single image")
 
     mx.random.seed(args.seed)
@@ -52,7 +53,6 @@ def main():
     from trellmlx.weight_loader import load_weights
     from trellmlx.samplers import flow_euler_sample
     from trellmlx.cleanup import cleanup_model
-    from trellmlx.checkpoint import load_checkpoint
 
     # Camera: manual FOV > camera saved with the generation checkpoint > default
     from generate_pixal3d import load_checkpointed_camera

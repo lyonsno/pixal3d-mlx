@@ -151,10 +151,11 @@ def test_viewset_conditioning_and_negatives(monkeypatch, posed):
         np.testing.assert_allclose(np.asarray(cond[key])[0, 0], np.array([64, 32, 0]) / 255)
 
 
-def test_cannot_resume_multiview_as_single_image(tmp_path, monkeypatch):
+@pytest.mark.parametrize("marker", ["multiview.json", "multiview.npz"])
+def test_cannot_resume_multiview_as_single_image(tmp_path, monkeypatch, marker):
     import resume_pixal3d
 
-    (tmp_path / 'multiview.json').write_text('{}')
+    (tmp_path / marker).write_text('{}')
     monkeypatch.setattr(sys, 'argv', ['resume_pixal3d.py', '--image', 'x', '--ckpt', str(tmp_path)])
     with pytest.raises(SystemExit) as exc:
         resume_pixal3d.main()
@@ -214,3 +215,24 @@ def test_non_square_rejected_before_matting(posed, monkeypatch):
     monkeypatch.setattr("trellmlx.multiview._load_image", lambda *a: pytest.fail("too early"))
     with pytest.raises(ValueError, match="Frame 1.*square"):
         load_views(posed)
+
+@pytest.mark.parametrize("source, marker", [
+    ("--image", "multiview.json"), ("--image", "multiview.npz"),
+    ("--views-dir", "camera.json"), ("--views-dir", "camera.npz"),
+])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_checkpoint_mode_conflict_preserves_files(tmp_path, monkeypatch, capsys,
+                                                   source, marker, mixed):
+    (tmp_path / marker).write_bytes(b"original")
+    (tmp_path / "shape_latent.npz").write_bytes(b"original stage")
+    if mixed:
+        for name in ["multiview.json", "camera.json"]:
+            (tmp_path / name).write_text("{}")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    monkeypatch.setattr(sys, "argv", ["generate_pixal3d.py", source, "unused",
+                                      "--save-checkpoints", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert "fresh --save-checkpoints" in capsys.readouterr().err
+    assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir()}
