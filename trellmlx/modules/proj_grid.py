@@ -102,25 +102,22 @@ def project_points_to_image(
         depth: [B, N] depth values.
         valid_mask: [B, N] mask for valid points.
     """
-    B = transform_matrix.shape[0]
-    N = points_3d.shape[1]
-
-    # Homogeneous coordinates [B, N, 4]
-    ones = mx.ones((B, N, 1), dtype=points_3d.dtype)
-    points_h = mx.concatenate([points_3d, ones], axis=-1)
-
     # World to camera: inverse of transform_matrix
     # Use numpy for the inverse (small 4x4 matrix, done once)
     tm_np = np.array(transform_matrix, dtype=np.float64)
     w2c_np = np.linalg.inv(tm_np)
     w2c = mx.array(w2c_np.astype(np.float32))
 
-    # Transform to camera coords: [B, N, 4] @ [B, 4, 4]^T -> [B, N, 3]
-    points_cam = (points_h @ w2c.transpose(0, 2, 1))[..., :3]
+    # Metal can reduce the input precision of float32 matmul. Apply the
+    # three affine rows directly to keep sub-pixel accuracy on dense grids.
+    x, y, z = (points_3d[..., i] for i in range(3))
 
-    x_cam = points_cam[..., 0]
-    y_cam = points_cam[..., 1]
-    z_cam = points_cam[..., 2]
+    def component(i):
+        row = w2c[:, i, :]
+        return (x * row[:, 0:1] + y * row[:, 1:2] +
+                z * row[:, 2:3] + row[:, 3:4])
+
+    x_cam, y_cam, z_cam = (component(i) for i in range(3))
 
     # Depth (Blender camera faces -Z)
     depth = -z_cam

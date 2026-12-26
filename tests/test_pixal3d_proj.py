@@ -100,6 +100,33 @@ class TestProjectPoints:
         assert bool(valid[0, 0]), "Center point should be valid"
         assert float(depth[0, 0]) > 0, "Depth should be positive"
 
+    def test_dense_projection_precision(self):
+        """Catch reduced-precision GPU matmul on a 64³ grid at 1024 pixels."""
+        axis = (np.arange(64, dtype=np.float32) + 0.5) / 64 - 0.5
+        grid = np.stack(np.meshgrid(axis, axis, axis, indexing="ij"), -1).reshape(-1, 3)
+        cameras = np.array([
+            [[1, 0, 0, 0], [0, 0, -1, -3.119205], [0, 1, 0, 0], [0, 0, 0, 1]],
+            [[0.8, 0, 0.6, 1.8], [0.6, 0, -0.8, -2.4], [0, 1, 0, 0], [0, 0, 0, 1]],
+        ], dtype=np.float32)
+        fov = np.array([0.34906585, 0.39], dtype=np.float32)
+        points = np.broadcast_to(grid, (2, len(grid), 3))
+        xy, depth, valid = project_points_to_image(
+            mx.array(points), mx.array(cameras), mx.array(fov), 1024
+        )
+
+        # Independent pinhole reference in camera axes, without MLX operations.
+        cam = cameras.astype(np.float64)
+        local = (points - cam[:, None, :3, 3]) @ cam[:, :3, :3]
+        z = -local[..., 2]
+        focal = 512 / np.tan(fov.astype(np.float64) / 2)
+        expected = 512 + local[..., :2] * [1, -1] * (focal[:, None] / z)[..., None]
+        error = np.max(np.abs(np.asarray(xy) - expected))
+        assert error <= 0.005, f"Maximum pixel error: {error}"
+        np.testing.assert_allclose(np.asarray(depth), z, rtol=0, atol=1e-6)
+        margin = np.min(np.minimum(expected, 1024 - expected), axis=-1)
+        away = np.abs(margin) > 0.005
+        np.testing.assert_array_equal(np.asarray(valid)[away], margin[away] > 0)
+
     def test_batch_projection_shape(self):
         """Output shapes should match input batch and point count."""
         B, N = 2, 100
