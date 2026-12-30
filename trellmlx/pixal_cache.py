@@ -1,0 +1,103 @@
+"""Find one locally usable Hub revision for the requested Pixal3D stages."""
+
+from pathlib import Path
+import re
+
+from huggingface_hub import constants
+
+
+PIXAL3D_REPO = "models--TencentARC--Pixal3D"
+DINOV3_REPO = "models--facebook--dinov3-vitl16-pretrain-lvd1689m"
+TRELLIS_LARGE_REPO = "models--microsoft--TRELLIS-image-large"
+TRELLIS_4B_REPO = "models--microsoft--TRELLIS.2-4B"
+
+PIXAL3D_PINNED = "0b31f9160aa400719af409098bff7936a932f726"
+TRELLIS_LARGE_PINNED = "25e0d31ffbebe4b5a97464dd851910efc3002d96"
+TRELLIS_4B_PINNED = "af44b45f2e35a493886929c6d786e563ec68364d"
+
+_PIXAL3D_FILES = {
+    "ss_flow": "ss_flow_img_dit_1_3B_64_bf16.safetensors",
+    "ss_dec": "ss_dec_conv3d_16l8_fp16.safetensors",
+    "lr_shape_flow": "slat_flow_img2shape_dit_1_3B_512_bf16.safetensors",
+    "shape_dec": "shape_dec_next_dc_f16c32_fp16.safetensors",
+    "hr_shape_flow": "slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors",
+    "tex_flow": "slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors",
+    "tex_dec": "tex_dec_next_dc_f16c32_fp16.safetensors",
+}
+
+_FALLBACK_REPOS = {
+    "ss_dec": (TRELLIS_LARGE_REPO, TRELLIS_LARGE_PINNED),
+    "tex_dec": (TRELLIS_4B_REPO, TRELLIS_4B_PINNED),
+}
+
+_MODE_ROLES = {
+    "generate": tuple(_PIXAL3D_FILES),
+    "ss_only": ("ss_flow", "ss_dec"),
+    "resume": ("shape_dec", "tex_flow", "tex_dec"),
+}
+
+
+def _snapshot(repo, usable, *, pin=None, optional=False):
+    """Prefer the original revision, then cached main, then a unique usable download."""
+    model = Path(constants.HF_HUB_CACHE).expanduser() / repo
+    snapshots = model / "snapshots"
+    if pin and usable(snapshots / pin):
+        return snapshots / pin
+    ref = model / "refs/main"
+    if ref.is_file():
+        revision = ref.read_text(encoding="utf-8", errors="replace").strip()
+        if re.fullmatch(r"[a-f0-9]{40}", revision) and usable(snapshots / revision):
+            return snapshots / revision
+
+    matches = [
+        path
+        for path in snapshots.glob("*")
+        if path.is_dir() and not path.name.startswith(".") and usable(path)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if optional:
+        return None
+    if matches:
+        raise ValueError(
+            f"Multiple usable snapshots in {snapshots}. Set the cached refs/main revision."
+        )
+    # Keep the original loader path on a cache miss. Never compose partial revisions.
+    return snapshots / pin if pin else snapshots
+
+
+def resolve_dinov3_weights() -> str:
+    """The ViT-L/16 release stores its backbone in model.safetensors."""
+    return str(
+        _snapshot(DINOV3_REPO, lambda path: (path / "model.safetensors").is_file())
+    )
+
+
+def resolve_pixal3d_checkpoints(mode: str = "generate") -> dict[str, str]:
+    """A Pixal3D revision can use either or both of the legacy TRELLIS decoders."""
+    if mode not in _MODE_ROLES:
+        raise ValueError(f"Unknown Pixal3D checkpoint mode: {mode!r}")
+    roles = _MODE_ROLES[mode]
+    fallbacks = {}
+    for role in roles:
+        if role in _FALLBACK_REPOS:
+            repo, pin = _FALLBACK_REPOS[role]
+            name = Path("ckpts") / _PIXAL3D_FILES[role]
+            other = _snapshot(
+                repo, lambda p: (p / name).is_file(), pin=pin, optional=True
+            )
+            if other:
+                fallbacks[role] = other / name
+
+    def usable(path):
+        return all(
+            role in fallbacks or (path / "ckpts" / _PIXAL3D_FILES[role]).is_file()
+            for role in roles
+        )
+
+    weights = _snapshot(PIXAL3D_REPO, usable, pin=PIXAL3D_PINNED) / "ckpts"
+    paths = {"dinov3": resolve_dinov3_weights()}
+    for role in roles:
+        local = weights / _PIXAL3D_FILES[role]
+        paths[role] = str(local if local.is_file() else fallbacks.get(role, local))
+    return paths

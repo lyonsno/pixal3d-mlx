@@ -343,10 +343,8 @@ def main():
               f"distance: {camera_params['distance']:.4f}")
 
     # Resolve checkpoint paths
-    HF_PIXAL3D = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--TencentARC--Pixal3D/"
-        "snapshots/0b31f9160aa400719af409098bff7936a932f726/ckpts/"
-    )
+    from trellmlx.pixal_cache import resolve_pixal3d_checkpoints
+    ckpts = resolve_pixal3d_checkpoints("ss_only" if args.ss_only else "generate")
 
     from trellmlx.weight_loader import load_weights
     from trellmlx.samplers import flow_euler_sample
@@ -362,17 +360,8 @@ def main():
     print("=== Loading DINOv3 backbone ===", flush=True)
     from trellmlx.models.dinov3 import DINOv3ViT, load_dinov3_weights
 
-    DINOV3_WEIGHTS = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--facebook--dinov3-vitl16-pretrain-lvd1689m/"
-        "snapshots/"
-    )
-    if os.path.isdir(DINOV3_WEIGHTS):
-        snapshots = [d for d in os.listdir(DINOV3_WEIGHTS) if not d.startswith(".")]
-        if snapshots:
-            DINOV3_WEIGHTS = os.path.join(DINOV3_WEIGHTS, snapshots[0])
-
     dinov3 = DINOv3ViT()
-    num_loaded = load_dinov3_weights(dinov3, DINOV3_WEIGHTS)
+    num_loaded = load_dinov3_weights(dinov3, ckpts["dinov3"])
     print(f"  DINOv3 loaded ({num_loaded} arrays).", flush=True)
 
     # === NAF upsampler (shared across stages that need it) ===
@@ -404,7 +393,7 @@ def main():
         context_channels=1024, proj_in_channels=1024,
         resolution=16,
     )
-    load_weights(ss_flow, HF_PIXAL3D + "ss_flow_img_dit_1_3B_64_bf16.safetensors", verbose=False)
+    load_weights(ss_flow, ckpts["ss_flow"], verbose=False)
     if args.quantize:
         from trellmlx.quantize import quantize_model
         quantize_model(ss_flow, bits=args.quantize)
@@ -429,17 +418,8 @@ def main():
     print(f"  Sampled: {time.perf_counter()-t0:.1f}s", flush=True)
 
     # Decode sparse structure
-    # Use TRELLIS.2 decoder (same architecture, different checkpoint)
-    HF_LARGE = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--microsoft--TRELLIS-image-large/"
-        "snapshots/25e0d31ffbebe4b5a97464dd851910efc3002d96/ckpts/"
-    )
-    ss_dec_ckpt = HF_PIXAL3D + "ss_dec_conv3d_16l8_fp16.safetensors"
-    if not os.path.exists(ss_dec_ckpt):
-        ss_dec_ckpt = HF_LARGE + "ss_dec_conv3d_16l8_fp16.safetensors"
-
     ss_dec = SparseStructureDecoder()
-    load_weights(ss_dec, ss_dec_ckpt, verbose=False)
+    load_weights(ss_dec, ckpts["ss_dec"], verbose=False)
 
     logits = ss_dec(z_s.astype(mx.float32))
     mx.eval(logits)
@@ -500,7 +480,7 @@ def main():
         num_blocks=30, mlp_hidden=8192,
         context_channels=1024, proj_in_channels=2048,
     )
-    load_weights(lr_slat_flow, HF_PIXAL3D + "slat_flow_img2shape_dit_1_3B_512_bf16.safetensors", verbose=False)
+    load_weights(lr_slat_flow, ckpts["lr_shape_flow"], verbose=False)
     if args.quantize:
         quantize_model(lr_slat_flow, bits=args.quantize)
 
@@ -525,7 +505,7 @@ def main():
     # === Stage 2b: Upsample to HR coordinates ===
     print("\n=== Stage 2b: Upsample → HR coordinates ===", flush=True)
 
-    shape_dec_ckpt = HF_PIXAL3D + "shape_dec_next_dc_f16c32_fp16.safetensors"
+    shape_dec_ckpt = ckpts["shape_dec"]
     decoder = SLatDecoder(out_channels=7, pred_subdiv=True)
     load_weights(decoder, shape_dec_ckpt, verbose=False)
 
@@ -579,7 +559,7 @@ def main():
         num_blocks=30, mlp_hidden=8192,
         context_channels=1024, proj_in_channels=2048,
     )
-    load_weights(hr_slat_flow, HF_PIXAL3D + "slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors", verbose=False)
+    load_weights(hr_slat_flow, ckpts["hr_shape_flow"], verbose=False)
     if args.quantize:
         quantize_model(hr_slat_flow, bits=args.quantize)
 
@@ -694,7 +674,7 @@ def main():
         num_blocks=30, mlp_hidden=8192,
         context_channels=1024, proj_in_channels=2048,
     )
-    load_weights(tex_flow, HF_PIXAL3D + "slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors", verbose=False)
+    load_weights(tex_flow, ckpts["tex_flow"], verbose=False)
     if args.quantize:
         quantize_model(tex_flow, bits=args.quantize)
 
@@ -738,17 +718,8 @@ def main():
     # === Stage 5: Texture Decode ===
     print("\n=== Stage 5: Texture Decode ===", flush=True)
 
-    tex_dec_ckpt = HF_PIXAL3D + "tex_dec_next_dc_f16c32_fp16.safetensors"
-    if not os.path.exists(tex_dec_ckpt):
-        # Fall back to TRELLIS.2 tex decoder if Pixal3D's isn't downloaded yet
-        HF_4B = os.path.expanduser(
-            "~/.cache/huggingface/hub/models--microsoft--TRELLIS.2-4B/"
-            "snapshots/af44b45f2e35a493886929c6d786e563ec68364d/ckpts/"
-        )
-        tex_dec_ckpt = HF_4B + "tex_dec_next_dc_f16c32_fp16.safetensors"
-
     tex_decoder = SLatDecoder(out_channels=6, pred_subdiv=False)
-    load_weights(tex_decoder, tex_dec_ckpt, verbose=False)
+    load_weights(tex_decoder, ckpts["tex_dec"], verbose=False)
 
     t0 = time.perf_counter()
     tex_out, tex_coords = tex_decoder(
