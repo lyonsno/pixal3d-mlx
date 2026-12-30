@@ -30,6 +30,8 @@ _FALLBACK_REPOS = {
     "tex_dec": (TRELLIS_4B_REPO, TRELLIS_4B_PINNED),
 }
 
+_REVISION = re.compile(r"[a-f0-9]{40}")
+
 _MODE_ROLES = {
     "generate": tuple(_PIXAL3D_FILES),
     "ss_only": ("ss_flow", "ss_dec"),
@@ -46,13 +48,13 @@ def _snapshot(repo, usable, *, pin=None, optional=False):
     ref = model / "refs/main"
     if ref.is_file():
         revision = ref.read_text(encoding="utf-8", errors="replace").strip()
-        if re.fullmatch(r"[a-f0-9]{40}", revision) and usable(snapshots / revision):
+        if _REVISION.fullmatch(revision) and usable(snapshots / revision):
             return snapshots / revision
 
     matches = [
         path
         for path in snapshots.glob("*")
-        if path.is_dir() and not path.name.startswith(".") and usable(path)
+        if _REVISION.fullmatch(path.name) and path.is_dir() and usable(path)
     ]
     if len(matches) == 1:
         return matches[0]
@@ -68,9 +70,8 @@ def _snapshot(repo, usable, *, pin=None, optional=False):
 
 def resolve_dinov3_weights() -> str:
     """The ViT-L/16 release stores its backbone in model.safetensors."""
-    return str(
-        _snapshot(DINOV3_REPO, lambda path: (path / "model.safetensors").is_file())
-    )
+    file = "model.safetensors"
+    return str(_snapshot(DINOV3_REPO, lambda path: (path / file).is_file()) / file)
 
 
 def resolve_pixal3d_checkpoints(mode: str = "generate") -> dict[str, str]:
@@ -83,9 +84,7 @@ def resolve_pixal3d_checkpoints(mode: str = "generate") -> dict[str, str]:
         if role in _FALLBACK_REPOS:
             repo, pin = _FALLBACK_REPOS[role]
             name = Path("ckpts") / _PIXAL3D_FILES[role]
-            other = _snapshot(
-                repo, lambda p: (p / name).is_file(), pin=pin, optional=True
-            )
+            other = _snapshot(repo, lambda p: (p / name).is_file(), pin=pin, optional=True)
             if other:
                 fallbacks[role] = other / name
 
@@ -101,3 +100,50 @@ def resolve_pixal3d_checkpoints(mode: str = "generate") -> dict[str, str]:
         local = weights / _PIXAL3D_FILES[role]
         paths[role] = str(local if local.is_file() else fallbacks.get(role, local))
     return paths
+
+
+def weight_metadata(paths: dict[str, str]) -> dict[str, str]:
+    """Keep the selected revisions with a shape. Never persist machine-local paths."""
+    decoder = Path(paths["tex_dec"])
+    return {
+        "pixal_revision": Path(paths["shape_dec"]).parents[1].name,
+        "dinov3_revision": Path(paths["dinov3"]).parent.name,
+        "trellis_texture_revision": (
+            decoder.parents[1].name if decoder.parents[3].name == TRELLIS_4B_REPO else ""
+        ),
+    }
+
+
+def resume_weights(checkpoint: dict) -> dict[str, str]:
+    """Replay the same weight sources even if refs/main or the cache root moved."""
+    keys = ("pixal_revision", "dinov3_revision", "trellis_texture_revision")
+    if not any(k in checkpoint for k in keys):
+        print(
+            "  WARNING: checkpoint has no weight revisions. Using the current local cache.",
+            flush=True,
+        )
+        return resolve_pixal3d_checkpoints("resume")
+
+    def revision(key):
+        value = checkpoint.get(key)
+        if key == "trellis_texture_revision" and isinstance(value, str) and value == "":
+            return value
+        if not isinstance(value, str) or not _REVISION.fullmatch(value):
+            raise ValueError(f"Missing or invalid checkpoint {key}")
+        return value
+
+    pixal, dino, fallback = map(revision, keys)
+    root = Path(constants.HF_HUB_CACHE).expanduser()
+    weights = root / PIXAL3D_REPO / "snapshots" / pixal / "ckpts"
+    paths = {role: weights / _PIXAL3D_FILES[role] for role in _MODE_ROLES["resume"]}
+    paths["dinov3"] = root / DINOV3_REPO / "snapshots" / dino / "model.safetensors"
+    if fallback:
+        paths["tex_dec"] = (
+            root / TRELLIS_4B_REPO / "snapshots" / fallback / "ckpts" / _PIXAL3D_FILES["tex_dec"]
+        )
+    for role, file in paths.items():
+        if not file.is_file():
+            raise FileNotFoundError(
+                f"Recorded {role} weight is missing from the local cache: {file}"
+            )
+    return {role: str(file) for role, file in paths.items()}

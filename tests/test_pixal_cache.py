@@ -39,9 +39,7 @@ class Loaded(Exception):
 
 
 @pytest.mark.parametrize("resume", [False, True])
-def test_cli_selects_one_complete_revision_per_requested_stage(
-    monkeypatch, tmp_path, resume
-):
+def test_cli_selects_one_complete_revision_per_requested_stage(monkeypatch, tmp_path, resume):
     monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path / "empty"))
     snapshot(tmp_path, PIXAL, PIN, [SHAPE if resume else FLOW])
@@ -95,19 +93,15 @@ def test_cli_selects_one_complete_revision_per_requested_stage(
             lambda model, path: seen.append(Path(path)) or 0,
         )
         monkeypatch.setattr("trellmlx.models.naf.NAF", object)
-        monkeypatch.setattr(
-            "trellmlx.models.naf_loader.load_naf_weights", lambda *a, **kw: None
-        )
+        monkeypatch.setattr("trellmlx.models.naf_loader.load_naf_weights", lambda *a, **kw: None)
         monkeypatch.setattr(
             "trellmlx.models.pixal3d_flow.Pixal3DSparseStructureFlowModel",
             lambda **kw: object(),
         )
-        monkeypatch.setattr(
-            generate_pixal3d, "extract_proj_features", lambda *a, **kw: ({}, {})
-        )
+        monkeypatch.setattr(generate_pixal3d, "extract_proj_features", lambda *a, **kw: ({}, {}))
         with pytest.raises(Loaded):
             generate_pixal3d.main()
-        assert seen == [encoder, weights / FLOW]
+        assert seen == [encoder / "model.safetensors", weights / FLOW]
 
 
 def test_full_requires_both_decoders_and_prefers_usable_pin(monkeypatch, tmp_path):
@@ -145,3 +139,92 @@ def test_unreferenced_revisions_need_a_unique_usable_match(monkeypatch, tmp_path
     snapshot(tmp_path, PIXAL, "3" * 40, [SS, FLOW])
     with pytest.raises(ValueError, match="Multiple"):
         resolve("ss_only")
+
+
+def test_discovered_encoder_opens_only_the_literal_file(tmp_path, monkeypatch):
+    import safetensors
+    from trellmlx.models.dinov3 import load_dinov3_weights
+    from trellmlx.pixal_cache import resolve_dinov3_weights
+
+    cache = tmp_path / "cache[X]"
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(cache))
+    actual = snapshot(cache, DINO, "a" * 40, ["model.safetensors", "zzz.safetensors"])
+    snapshot(tmp_path / "cacheX", DINO, "a" * 40, ["model.safetensors"])
+    opened = []
+
+    def stop(filename, **kwargs):
+        opened.append(Path(filename))
+        raise Loaded
+
+    monkeypatch.setattr(safetensors, "safe_open", stop)
+    with pytest.raises(Loaded):
+        load_dinov3_weights(object(), resolve_dinov3_weights())
+    assert opened == [actual / "model.safetensors"]
+    assert Path(resolve_dinov3_weights()) == actual / "model.safetensors"
+
+
+def test_backups_are_not_revisions_and_hub_symlinks_work(tmp_path, monkeypatch):
+    from trellmlx.pixal_cache import resolve_pixal3d_checkpoints as resolve
+
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    for model, files in [
+        (PIXAL, [FLOW, SS]),
+        (DINO, ["model.safetensors"]),
+        ("microsoft--TRELLIS-image-large", [SS]),
+    ]:
+        snapshot(tmp_path, model, "backup", files)
+        snapshot(tmp_path, model, "1" * 40, [], main=True)
+    # A backup must never be selected, even as the sole complete candidate.
+    assert all("backup" not in Path(p).parts for p in resolve("ss_only").values())
+    valid = snapshot(tmp_path, PIXAL, "2" * 40, [FLOW])
+    alternate = snapshot(tmp_path, "microsoft--TRELLIS-image-large", "3" * 40, [SS])
+    dino = snapshot(tmp_path, DINO, "4" * 40, ["model.safetensors"])
+    # The report's workaround is a valid revision alias.
+    (valid.parent.parent / PIN).symlink_to(valid.parent, target_is_directory=True)
+    result = resolve("ss_only")
+    assert Path(result["ss_flow"]).samefile(valid / FLOW)
+    assert Path(result["ss_dec"]) == alternate / SS
+    assert Path(result["dinov3"]) == dino / "model.safetensors"
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_saved_shape_keeps_the_generating_weights(monkeypatch, tmp_path, use_fallback):
+    from trellmlx import pixal_cache, checkpoint
+
+    root = tmp_path / "cache"
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(root))
+    # A pinned six-file download is enough for resume, but not for generation.
+    core = [SS, FLOW, SHAPE, TEXTURE, "slat_flow_img2shape_dit_1_3B_512_bf16.safetensors"]
+    snapshot(root, PIXAL, PIN, core + [TEX_DEC])
+    full = core + ["slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors"]
+    if use_fallback:
+        snapshot(root, "microsoft--TRELLIS.2-4B", "b" * 40, [TEX_DEC], main=True)
+    else:
+        full.append(TEX_DEC)
+    primary = snapshot(root, PIXAL, "a" * 40, full, main=True)
+    snapshot(root, DINO, "1" * 40, ["model.safetensors"], main=True)
+    generated = pixal_cache.resolve_pixal3d_checkpoints()
+    assert Path(generated["shape_dec"]) == primary / SHAPE
+    ckpt = tmp_path / "run"
+    checkpoint.save_checkpoint(
+        ckpt,
+        "shape_latent",
+        hr_slat=np.zeros((1, 32)),
+        hr_resolution=512,
+        **pixal_cache.weight_metadata(generated),
+    )
+    data = checkpoint.load_checkpoint(ckpt, "shape_latent")
+    expected = {role: generated[role] for role in ("shape_dec", "tex_flow", "tex_dec", "dinov3")}
+    assert pixal_cache.resume_weights(data) == expected
+    (primary / TEX_DEC).touch()
+    moved = tmp_path / "moved"
+    root.rename(moved)
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(moved))
+    assert pixal_cache.resume_weights(data) == {
+        k: str(moved / Path(v).relative_to(root)) for k, v in expected.items()
+    }
+    with pytest.raises(ValueError):
+        pixal_cache.resume_weights(dict(data, pixal_revision="../outside"))
+    (moved / (primary / SHAPE).relative_to(root)).rename(tmp_path / "missing")
+    with pytest.raises(FileNotFoundError, match="shape_dec"):
+        pixal_cache.resume_weights(data)

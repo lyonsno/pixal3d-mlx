@@ -343,7 +343,7 @@ def main():
               f"distance: {camera_params['distance']:.4f}")
 
     # Resolve checkpoint paths
-    from trellmlx.pixal_cache import resolve_pixal3d_checkpoints
+    from trellmlx.pixal_cache import resolve_pixal3d_checkpoints, weight_metadata
     ckpts = resolve_pixal3d_checkpoints("ss_only" if args.ss_only else "generate")
 
     from trellmlx.weight_loader import load_weights
@@ -592,7 +592,8 @@ def main():
         save_checkpoint(ckpt_dir, "shape_latent",
                         hr_slat=np.array(hr_slat),
                         quant_coords=quant_coords,
-                        hr_resolution=hr_resolution)
+                        hr_resolution=hr_resolution,
+                        **weight_metadata(ckpts))
 
     # === Stage 3: Shape Decode ===
     print("\n=== Stage 3: Decode Shape ===", flush=True)

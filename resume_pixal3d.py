@@ -66,12 +66,11 @@ def main():
         print("  WARNING: checkpoint has no camera.json; resumed stages use the default FOV, "
               "not the camera that produced the shape.", flush=True)
 
-    from trellmlx.pixal_cache import resolve_pixal3d_checkpoints
-    ckpts = resolve_pixal3d_checkpoints("resume")
-
     # === Load checkpoint ===
     print("=== Loading shape_latent checkpoint ===", flush=True)
+    from trellmlx.pixal_cache import resume_weights
     ckpt = load_checkpoint(args.ckpt, 'shape_latent')
+    ckpts = resume_weights(ckpt)
     hr_slat = mx.array(ckpt['hr_slat'])
     quant_coords = ckpt['quant_coords']
     hr_coords_3d = quant_coords[:, 1:4]
