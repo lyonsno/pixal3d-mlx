@@ -113,6 +113,7 @@ def test_full_requires_both_decoders_and_prefers_usable_pin(monkeypatch, tmp_pat
         "slat_flow_img2shape_dit_1_3B_512_bf16.safetensors",
         "slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors",
     ]
+    snapshot(tmp_path, DINO, "c" * 40, ["model.safetensors"])
     pin = snapshot(tmp_path, PIXAL, PIN, core)
     main = snapshot(tmp_path, PIXAL, "1" * 40, core + [SS, TEX_DEC], main=True)
     from trellmlx.pixal_cache import resolve_pixal3d_checkpoints as resolve
@@ -133,6 +134,7 @@ def test_unreferenced_revisions_need_a_unique_usable_match(monkeypatch, tmp_path
     monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
     from trellmlx.pixal_cache import resolve_pixal3d_checkpoints as resolve
 
+    snapshot(tmp_path, DINO, "c" * 40, ["model.safetensors"])
     snapshot(tmp_path, PIXAL, "1" * 40, [SS], main=True)
     usable = snapshot(tmp_path, PIXAL, "2" * 40, [SS, FLOW])
     assert Path(resolve("ss_only")["ss_flow"]) == usable / FLOW
@@ -175,7 +177,8 @@ def test_backups_are_not_revisions_and_hub_symlinks_work(tmp_path, monkeypatch):
         snapshot(tmp_path, model, "backup", files)
         snapshot(tmp_path, model, "1" * 40, [], main=True)
     # A backup must never be selected, even as the sole complete candidate.
-    assert all("backup" not in Path(p).parts for p in resolve("ss_only").values())
+    with pytest.raises(FileNotFoundError, match="Pixal3D"):
+        resolve("ss_only")
     valid = snapshot(tmp_path, PIXAL, "2" * 40, [FLOW])
     alternate = snapshot(tmp_path, "microsoft--TRELLIS-image-large", "3" * 40, [SS])
     dino = snapshot(tmp_path, DINO, "4" * 40, ["model.safetensors"])
@@ -228,3 +231,67 @@ def test_saved_shape_keeps_the_generating_weights(monkeypatch, tmp_path, use_fal
     (moved / (primary / SHAPE).relative_to(root)).rename(tmp_path / "missing")
     with pytest.raises(FileNotFoundError, match="shape_dec"):
         pixal_cache.resume_weights(data)
+
+
+def test_unversioned_neighbor_is_not_an_encoder(tmp_path, monkeypatch):
+    from trellmlx.pixal_cache import resolve_dinov3_weights
+
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    partial = snapshot(tmp_path, DINO, "3" * 40, [], main=True)
+    (partial.parent / "model.safetensors").touch()
+    with pytest.raises(FileNotFoundError, match="dinov3"):
+        resolve_dinov3_weights()
+
+
+@pytest.mark.parametrize("alias", ["revision", "ckpts"])
+def test_checkpoint_outlives_the_old_snapshot_workaround(tmp_path, monkeypatch, alias):
+    from trellmlx import checkpoint, pixal_cache
+
+    root = tmp_path / "cache"
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(root))
+    revision = "b0cb2e1b794cab9aa0ac38a95d794a4d9337437f"
+    required = [SHAPE, TEXTURE, TEX_DEC]
+    complete = [
+        SS,
+        FLOW,
+        *required,
+        "slat_flow_img2shape_dit_1_3B_512_bf16.safetensors",
+        "slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors",
+    ]
+    actual = snapshot(root, PIXAL, revision, complete, main=True)
+    # Hub files point to blobs. Only the enclosing snapshot identifies their revision.
+    blob = actual.parents[2] / "blobs" / "sample"
+    blob.parent.mkdir()
+    (actual / SHAPE).rename(blob)
+    (actual / SHAPE).symlink_to(blob)
+    snapshot(root, DINO, "c" * 40, ["model.safetensors"])
+    pin = actual.parent.parent / PIN
+    if alias == "revision":
+        pin.symlink_to(actual.parent, target_is_directory=True)
+    else:
+        pin.mkdir()
+        (pin / "ckpts").symlink_to(actual, target_is_directory=True)
+    generated = pixal_cache.resolve_pixal3d_checkpoints()
+    checkpoint.save_checkpoint(
+        tmp_path,
+        "shape_latent",
+        hr_slat=np.zeros((1, 32)),
+        **pixal_cache.weight_metadata(generated),
+    )
+    saved = checkpoint.load_checkpoint(tmp_path, "shape_latent")
+    assert saved["pixal_revision"] == revision
+    moved = tmp_path / "other"
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(moved))
+    expected = snapshot(moved, PIXAL, revision, complete)
+    alternate = snapshot(moved, PIXAL, PIN, required)
+    snapshot(moved, DINO, "c" * 40, ["model.safetensors"])
+    replay = pixal_cache.resume_weights(saved)
+    assert [Path(replay[r]) for r in ("shape_dec", "tex_flow", "tex_dec")] == [
+        expected / x for x in required
+    ]
+    # A retargeted directory cannot stand in for the saved revision on replay.
+    target = expected.parent
+    target.rename(tmp_path / "saved")
+    target.symlink_to(alternate.parent, target_is_directory=True)
+    with pytest.raises((FileNotFoundError, ValueError)):
+        pixal_cache.resume_weights(saved)

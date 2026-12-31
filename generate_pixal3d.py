@@ -342,15 +342,13 @@ def main():
         print(f"Default FOV: {math.degrees(camera_params['camera_angle_x']):.1f} deg, "
               f"distance: {camera_params['distance']:.4f}")
 
-    # Resolve checkpoint paths
     from trellmlx.pixal_cache import resolve_pixal3d_checkpoints, weight_metadata
-    ckpts = resolve_pixal3d_checkpoints("ss_only" if args.ss_only else "generate")
-
     from trellmlx.weight_loader import load_weights
     from trellmlx.samplers import flow_euler_sample
     from trellmlx.cleanup import cleanup_model, cleanup
     from trellmlx.checkpoint import save_checkpoint, load_checkpoint, has_checkpoint
 
+    ckpts = resolve_pixal3d_checkpoints("ss_only" if args.ss_only else "generate")
     ckpt_dir = args.save_checkpoints
     save_ckpts = ckpt_dir is not None
     if save_ckpts:

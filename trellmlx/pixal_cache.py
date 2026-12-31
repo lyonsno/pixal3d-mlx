@@ -39,33 +39,54 @@ _MODE_ROLES = {
 }
 
 
+def _canonical_snapshot(repo, revision):
+    """Follow revision/ckpts directory aliases, leaving Hub links to individual blobs alone."""
+    if not _REVISION.fullmatch(revision):
+        return None
+    snapshots = Path(constants.HF_HUB_CACHE).expanduser() / repo / "snapshots"
+    candidate = snapshots / revision
+    if repo != DINOV3_REPO:
+        candidate /= "ckpts"
+    try:
+        directory = candidate.resolve(strict=True)
+        if repo != DINOV3_REPO:
+            if directory.name != "ckpts":
+                return None
+            directory = directory.parent
+        if directory.parent != snapshots.resolve() or not _REVISION.fullmatch(directory.name):
+            return None
+        return snapshots / directory.name
+    except (OSError, RuntimeError):
+        return None
+
+
 def _snapshot(repo, usable, *, pin=None, optional=False):
     """Prefer the original revision, then cached main, then a unique usable download."""
     model = Path(constants.HF_HUB_CACHE).expanduser() / repo
     snapshots = model / "snapshots"
-    if pin and usable(snapshots / pin):
-        return snapshots / pin
-    ref = model / "refs/main"
-    if ref.is_file():
-        revision = ref.read_text(encoding="utf-8", errors="replace").strip()
-        if _REVISION.fullmatch(revision) and usable(snapshots / revision):
-            return snapshots / revision
 
-    matches = [
-        path
-        for path in snapshots.glob("*")
-        if _REVISION.fullmatch(path.name) and path.is_dir() and usable(path)
-    ]
+    def candidate(name):
+        path = _canonical_snapshot(repo, name)
+        return path if path and usable(path) else None
+
+    if pin and (preferred := candidate(pin)):
+        return preferred
+    ref = model / "refs/main"
+    if ref.is_file() and (
+        main := candidate(ref.read_text(encoding="utf-8", errors="replace").strip())
+    ):
+        return main
+
+    matches = {path for p in snapshots.glob("*") if (path := candidate(p.name))}
     if len(matches) == 1:
-        return matches[0]
+        return matches.pop()
     if optional:
         return None
     if matches:
         raise ValueError(
             f"Multiple usable snapshots in {snapshots}. Set the cached refs/main revision."
         )
-    # Keep the original loader path on a cache miss. Never compose partial revisions.
-    return snapshots / pin if pin else snapshots
+    raise FileNotFoundError(f"No usable local revision in {snapshots}")
 
 
 def resolve_dinov3_weights() -> str:
@@ -133,13 +154,19 @@ def resume_weights(checkpoint: dict) -> dict[str, str]:
         return value
 
     pixal, dino, fallback = map(revision, keys)
-    root = Path(constants.HF_HUB_CACHE).expanduser()
-    weights = root / PIXAL3D_REPO / "snapshots" / pixal / "ckpts"
+
+    def recorded(repo, revision):
+        target = _canonical_snapshot(repo, revision)
+        if not target or target.name != revision:
+            raise FileNotFoundError(f"Missing or redirected recorded snapshot {repo}@{revision}")
+        return target
+
+    weights = recorded(PIXAL3D_REPO, pixal) / "ckpts"
     paths = {role: weights / _PIXAL3D_FILES[role] for role in _MODE_ROLES["resume"]}
-    paths["dinov3"] = root / DINOV3_REPO / "snapshots" / dino / "model.safetensors"
+    paths["dinov3"] = recorded(DINOV3_REPO, dino) / "model.safetensors"
     if fallback:
         paths["tex_dec"] = (
-            root / TRELLIS_4B_REPO / "snapshots" / fallback / "ckpts" / _PIXAL3D_FILES["tex_dec"]
+            recorded(TRELLIS_4B_REPO, fallback) / "ckpts" / _PIXAL3D_FILES["tex_dec"]
         )
     for role, file in paths.items():
         if not file.is_file():

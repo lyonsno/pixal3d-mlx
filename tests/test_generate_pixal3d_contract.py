@@ -9,6 +9,8 @@ import pytest
 
 import generate_pixal3d
 
+pytestmark = pytest.mark.usefixtures("pixal_weight_files")
+
 
 class ReachedSampler(Exception):
     pass

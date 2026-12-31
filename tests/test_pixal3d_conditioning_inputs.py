@@ -108,6 +108,7 @@ def _stub_models(monkeypatch):
     monkeypatch.setattr(weight_loader, "load_weights", lambda *a, **k: None)
 
 
+@pytest.mark.usefixtures("pixal_weight_files")
 def test_moge_and_stage_conditioning_share_the_preprocessed_image(monkeypatch, tmp_path):
     import generate_pixal3d
 
@@ -136,6 +137,7 @@ def test_moge_and_stage_conditioning_share_the_preprocessed_image(monkeypatch, t
     assert captured["stage_camera"]["distance"] == pytest.approx(2.1)
 
 
+@pytest.mark.usefixtures("pixal_weight_files")
 def test_generation_checkpoints_the_camera(monkeypatch, tmp_path):
     import generate_pixal3d
 
@@ -160,6 +162,7 @@ def test_generation_checkpoints_the_camera(monkeypatch, tmp_path):
     assert meta["mesh_scale"] == pytest.approx(1.0)
 
 
+@pytest.mark.usefixtures("pixal_weight_files")
 def test_resume_uses_checkpointed_camera(monkeypatch, tmp_path):
     import generate
     import resume_pixal3d
