@@ -295,3 +295,48 @@ def test_checkpoint_outlives_the_old_snapshot_workaround(tmp_path, monkeypatch, 
     target.symlink_to(alternate.parent, target_is_directory=True)
     with pytest.raises((FileNotFoundError, ValueError)):
         pixal_cache.resume_weights(saved)
+
+
+@pytest.mark.parametrize(
+    "mode,repo,file",
+    [
+        ("ss_only", "microsoft--TRELLIS-image-large", SS),
+        ("resume", "microsoft--TRELLIS.2-4B", TEX_DEC),
+        ("generate", "microsoft--TRELLIS.2-4B", TEX_DEC),
+    ],
+)
+def test_inaccessible_optional_repo_cannot_break_a_local_download(
+    tmp_path, monkeypatch, mode, repo, file
+):
+    from trellmlx.pixal_cache import resolve_pixal3d_checkpoints as resolve
+
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    files = [
+        FLOW,
+        SS,
+        SHAPE,
+        TEXTURE,
+        TEX_DEC,
+        "slat_flow_img2shape_dit_1_3B_512_bf16.safetensors",
+        "slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors",
+    ]
+    pin = snapshot(tmp_path, PIXAL, PIN, files)
+    snapshot(tmp_path, DINO, "d" * 40, ["model.safetensors"])
+    snapshot(tmp_path, repo, "b" * 40, [file], main=True)
+    ref = tmp_path / ("models--" + repo) / "refs/main"
+    original = Path.read_text
+
+    def denied(path, *a, **k):
+        if path == ref:
+            raise PermissionError(f"unreadable {ref}")
+        return original(path, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    role = "tex_dec" if file == TEX_DEC else "ss_dec"
+    assert Path(resolve(mode)[role]) == pin / file
+    # The fallback becomes necessary only after the local decoder disappears.
+    (pin / file).rename(tmp_path / "parked")
+    with pytest.raises(FileNotFoundError, match="TRELLIS"):
+        resolve(mode)
+    other = snapshot(tmp_path, PIXAL, "e" * 40, files, main=True)
+    assert Path(resolve(mode)[role]) == other / file

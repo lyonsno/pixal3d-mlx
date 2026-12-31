@@ -72,10 +72,13 @@ def _snapshot(repo, usable, *, pin=None, optional=False):
     if pin and (preferred := candidate(pin)):
         return preferred
     ref = model / "refs/main"
-    if ref.is_file() and (
-        main := candidate(ref.read_text(encoding="utf-8", errors="replace").strip())
-    ):
-        return main
+    try:
+        revision = ref.read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        pass
+    else:
+        if main := candidate(revision):
+            return main
 
     matches = {path for p in snapshots.glob("*") if (path := candidate(p.name))}
     if len(matches) == 1:
@@ -101,25 +104,41 @@ def resolve_pixal3d_checkpoints(mode: str = "generate") -> dict[str, str]:
         raise ValueError(f"Unknown Pixal3D checkpoint mode: {mode!r}")
     roles = _MODE_ROLES[mode]
     fallbacks = {}
-    for role in roles:
-        if role in _FALLBACK_REPOS:
+    unavailable = {}
+
+    def checkpoint(snapshot, role):
+        name = Path("ckpts") / _PIXAL3D_FILES[role]
+        local = snapshot / name
+        if local.is_file():
+            return local
+        if role not in _FALLBACK_REPOS:
+            return None
+        if role not in fallbacks:
             repo, pin = _FALLBACK_REPOS[role]
-            name = Path("ckpts") / _PIXAL3D_FILES[role]
-            other = _snapshot(repo, lambda p: (p / name).is_file(), pin=pin, optional=True)
-            if other:
-                fallbacks[role] = other / name
+            try:
+                other = _snapshot(repo, lambda p: (p / name).is_file(), pin=pin, optional=True)
+            except OSError as exc:
+                unavailable[role] = f"{repo} ({exc})"
+                other = None
+            fallbacks[role] = other / name if other else None
+        return fallbacks[role]
 
     def usable(path):
-        return all(
-            role in fallbacks or (path / "ckpts" / _PIXAL3D_FILES[role]).is_file()
-            for role in roles
-        )
+        return all(checkpoint(path, role) is not None for role in roles)
 
-    weights = _snapshot(PIXAL3D_REPO, usable, pin=PIXAL3D_PINNED) / "ckpts"
+    try:
+        selected = _snapshot(PIXAL3D_REPO, usable, pin=PIXAL3D_PINNED)
+    except FileNotFoundError as error:
+        if unavailable:
+            details = ", ".join(f"{role} from {reason}" for role, reason in unavailable.items())
+            raise FileNotFoundError(f"{error}. Could not inspect fallback {details}") from error
+        raise
     paths = {"dinov3": resolve_dinov3_weights()}
     for role in roles:
-        local = weights / _PIXAL3D_FILES[role]
-        paths[role] = str(local if local.is_file() else fallbacks.get(role, local))
+        weight = checkpoint(selected, role)
+        if weight is None:
+            raise FileNotFoundError(f"Missing {role} in {selected}")
+        paths[role] = str(weight)
     return paths
 
 
