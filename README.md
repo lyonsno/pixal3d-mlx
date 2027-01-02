@@ -167,6 +167,13 @@ MLX loads weights in 0.27s vs 5.4s for PyTorch.
 
 See [docs/moge-camera-estimation.md](docs/moge-camera-estimation.md) for implementation details.
 
+## Built with this project
+
+- [Pixal Studio](https://noahlyons.dev/projects#pixal-studio) wrapped the port in a desktop app and documented four exports on a 24 GB M5 Pro, including the geometry failures.
+- [MeshHarbor](https://noahlyons.dev/projects#meshharbor) cut export time from 16 seconds to 10 on an M3 Pro by overlapping mesh cleanup and UV processing with sampling.
+
+[Report bugs in GitHub Issues](https://github.com/lyonsno/pixal3d-mlx/issues). Complaints regarding correct operation may be directed to [complaints@basinmaintenance.org](mailto:complaints@basinmaintenance.org?subject=pixal3d-mlx).
+
 ## Credits
 
 - [Pixal3D](https://github.com/TencentARC/Pixal3D) by TencentARC — the model and paper (SIGGRAPH 2026)
