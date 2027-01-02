@@ -31,7 +31,7 @@ def test_mlx_function_docstring_matches_default_backend_contract():
     assert "Use estimate_camera_params() (PyTorch/MPS) for production." not in doc
 
 
-def test_generate_pixal3d_falls_back_when_moge_estimator_raises(monkeypatch, tmp_path, capsys):
+def test_generate_pixal3d_falls_back_when_moge_estimator_raises(monkeypatch, tmp_path, capsys, pixal_cache):
     """MoGe inference failures should not crash the generation entrypoint."""
     from PIL import Image
     import trellmlx.moge_camera as moge_camera

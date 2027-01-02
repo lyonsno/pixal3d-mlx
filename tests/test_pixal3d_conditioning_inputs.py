@@ -108,7 +108,7 @@ def _stub_models(monkeypatch):
     monkeypatch.setattr(weight_loader, "load_weights", lambda *a, **k: None)
 
 
-def test_moge_and_stage_conditioning_share_the_preprocessed_image(monkeypatch, tmp_path):
+def test_moge_and_stage_conditioning_share_the_preprocessed_image(monkeypatch, tmp_path, pixal_cache):
     import generate_pixal3d
 
     image_path = _rgba_fixture(tmp_path / "in.png")
@@ -136,7 +136,7 @@ def test_moge_and_stage_conditioning_share_the_preprocessed_image(monkeypatch, t
     assert captured["stage_camera"]["distance"] == pytest.approx(2.1)
 
 
-def test_generation_checkpoints_the_camera(monkeypatch, tmp_path):
+def test_generation_checkpoints_the_camera(monkeypatch, tmp_path, pixal_cache):
     import generate_pixal3d
 
     image_path = _rgba_fixture(tmp_path / "in.png")
@@ -160,7 +160,7 @@ def test_generation_checkpoints_the_camera(monkeypatch, tmp_path):
     assert meta["mesh_scale"] == pytest.approx(1.0)
 
 
-def test_resume_uses_checkpointed_camera(monkeypatch, tmp_path):
+def test_resume_uses_checkpointed_camera(monkeypatch, tmp_path, pixal_cache):
     import generate
     import resume_pixal3d
     import trellmlx.cleanup as cleanup

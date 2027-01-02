@@ -37,12 +37,15 @@ source .venv/bin/activate
 uv pip install -e .
 
 # Hugging Face auth (needed for gated DINOv3 weights):
-huggingface-cli login
+hf auth login
 # Request access: https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m
 
-# Download model weights (~24 GB for Pixal3D, ~1 GB for DINOv3):
-huggingface-cli download TencentARC/Pixal3D
-huggingface-cli download facebook/dinov3-vitl16-pretrain-lvd1689m
+# Shared encoder (~1 GB):
+hf download facebook/dinov3-vitl16-pretrain-lvd1689m
+# For single-image inference, use the snapshot expected by generate_pixal3d.py.
+# For multi-view only, skip this download and use the command below instead.
+hf download TencentARC/Pixal3D --revision 0b31f9160aa400719af409098bff7936a932f726 \
+  --include 'ckpts/*.safetensors'
 
 # Download and convert NAF weights (~3 MB, needs torch for one-time conversion):
 mkdir -p weights
@@ -73,6 +76,52 @@ PYTHONPATH=. python generate_pixal3d.py --image photo.png --output mesh.glb --te
 # Resume from checkpoint (skip geometry, redo texture):
 PYTHONPATH=. python resume_pixal3d.py --image photo.png --ckpt outputs/ckpt_dir --output mesh.glb
 ```
+
+### Multi-view inference
+
+Use `--views-dir` in place of `--image` for posed views of one object. This uses
+[TencentARC's multi-view models](https://github.com/TencentARC/Pixal3D#multi-view-inference)
+and averages features after projecting each view into the same 3D grid.
+Views run sequentially to limit peak memory.
+
+Prepare DINOv3 and NAF as above. With the current Hugging Face CLI, download the four
+multi-view flows and shared decoders into the Hugging Face cache (~24 GB).
+For a first run, use the [upstream example images and transforms.json](https://github.com/TencentARC/Pixal3D/tree/master/assets/mv_images/example).
+
+```bash
+hf download TencentARC/Pixal3D --revision b0cb2e1b794cab9aa0ac38a95d794a4d9337437f \
+  --include 'ckpts/*_mv.safetensors' 'ckpts/*_dec_*.safetensors'
+python generate_pixal3d.py --views-dir /path/to/Pixal3D/assets/mv_images/example \
+  --output outputs/multiview.glb
+```
+
+- Supply a directory with `transforms.json` and the images it lists. Each frame
+  needs a relative `file_path` and a 4×4 Blender camera-to-world `transform_matrix`.
+  Set `camera_angle_x` in radians globally or per frame. Optional `mesh_scale` defaults to 1.
+- Put a level, centred front view first. It defines the output orientation.
+  Frame 0 must aim at the origin within 0.001 radians. A centred but rotated
+  or tilted first camera produces a warning. Put close-ups later.
+- Use rigid, right-handed poses with local −Z forward and +Y up. The origin
+  must be in front of every camera, even when outside a detail shot.
+  Convert OpenCV poses to Blender axes and camera-to-world direction first.
+- Supply square images calibrated for that framing. Use RGBA with a real
+  mask for reproducibility. Opaque inputs use the default rembg model,
+  which differs from Tencent’s RMBG-2.0. Use `--no-rembg` for images already
+  on black. Each stage resizes the image before premultiplying alpha.
+- Use `--num-views N` to select the first N frames. This mode skips MoGe.
+  The default resolution is 1024. For a smaller MLX preview, add
+  `--resolution 512`. Tencent’s cascade does not support this preview.
+  The MLX texture stage uses a 512 NAF feature map where Tencent uses 1024.
+- Set `HF_HUB_CACHE` or `HF_HOME` before launching to select a custom Hub
+  cache. The CLI checks the files for the selected stages before loading
+  models. NAF stays in `weights/naf_release.safetensors` beside the CLI.
+  A structure-only run (`--ss-only`) skips NAF, shape and texture weights.
+- Choose a fresh `--save-checkpoints` directory for each run. The CLI rejects
+  folders from the other mode. Multi-view checkpoints are for inspection.
+  Single-image resume cannot replay them.
+
+To check projection, fusion and CLI routing without downloading models, run
+`python -m pytest tests/test_multiview*.py tests/test_generate_pixal3d_contract.py tests/test_pixal3d_paths.py`.
 
 ### Pipeline
 
