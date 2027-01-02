@@ -7,7 +7,7 @@ Uses synthetic meshes with known UV layouts for deterministic verification.
 import numpy as np
 import pytest
 
-from trellmlx.texture_bake import rasterize_uv, sample_voxel_attrs
+from trellmlx.texture_bake import rasterize_uv, sample_voxel_attrs, uv_unwrap
 
 
 def _make_uv_quad():
@@ -52,6 +52,27 @@ def _make_partial_uv_triangle():
         [0.0, 1.0],
     ], dtype=np.float32)
     return vertices, faces, uvs
+
+
+def test_uv_unwrap_preserves_small_nonzero_faces():
+    """A small disconnected face must not collapse to the atlas origin."""
+    vertices = np.array([
+        [0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0],
+        [0.1, 0.1, 0.2], [0.1001, 0.1, 0.2], [0.1, 0.1001, 0.2],
+    ], dtype=np.float32)
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.uint32)
+    original = vertices.copy()
+
+    positions, triangles, uvs, mapping = uv_unwrap(vertices, faces)
+
+    np.testing.assert_array_equal(vertices, original)
+    np.testing.assert_array_equal(mapping[triangles], faces)
+    np.testing.assert_array_equal(positions[triangles], original[faces])
+    assert np.isfinite(uvs).all()
+    a, b, c = uvs[triangles].transpose(1, 0, 2)
+    ab, ac = b - a, c - a
+    twice_area = ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]
+    assert (np.abs(twice_area) > 0).all()
 
 
 class TestRasterizeUV:
